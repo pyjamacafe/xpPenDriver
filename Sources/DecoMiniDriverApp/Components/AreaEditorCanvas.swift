@@ -174,10 +174,10 @@ struct AreaEditorCanvas: View {
 
         let sel = rect.clamped()
         let selFrame = CGRect(
-            x: plotRect.minX + sel.x * plotRect.width,
-            y: plotRect.minY + sel.y * plotRect.height,
-            width: sel.width * plotRect.width,
-            height: sel.height * plotRect.height
+            x: plotRect.minX + CGFloat(sel.x) * plotRect.width,
+            y: plotRect.minY + CGFloat(sel.y) * plotRect.height,
+            width: CGFloat(sel.width) * plotRect.width,
+            height: CGFloat(sel.height) * plotRect.height
         )
         let activeMode = dragMode ?? hoverMode
 
@@ -189,10 +189,10 @@ struct AreaEditorCanvas: View {
                 // Draw monitor frames + labels if displaying multi-monitor combined space.
                 for mon in monitorFrames {
                     let mr = CGRect(
-                        x: plotRect.minX + mon.rect.x * plotRect.width + 1,
-                        y: plotRect.minY + mon.rect.y * plotRect.height + 1,
-                        width: max(mon.rect.width * plotRect.width - 2, 2),
-                        height: max(mon.rect.height * plotRect.height - 2, 2)
+                        x: plotRect.minX + CGFloat(mon.rect.x) * plotRect.width + 1,
+                        y: plotRect.minY + CGFloat(mon.rect.y) * plotRect.height + 1,
+                        width: max(CGFloat(mon.rect.width) * plotRect.width - 2, 2),
+                        height: max(CGFloat(mon.rect.height) * plotRect.height - 2, 2)
                     )
                     ctx.fill(Path(roundedRect: mr, cornerRadius: 2), with: .color(Color.primary.opacity(0.05)))
                     ctx.stroke(Path(roundedRect: mr, cornerRadius: 2), with: .color(Color.secondary.opacity(0.45)), lineWidth: 1)
@@ -230,10 +230,10 @@ struct AreaEditorCanvas: View {
                 // Optional effective aspect-locked inner rect.
                 if let eff = effectiveRect, eff != sel {
                     let effFrame = CGRect(
-                        x: plotRect.minX + eff.x * plotRect.width,
-                        y: plotRect.minY + eff.y * plotRect.height,
-                        width: eff.width * plotRect.width,
-                        height: eff.height * plotRect.height
+                        x: plotRect.minX + CGFloat(eff.x) * plotRect.width,
+                        y: plotRect.minY + CGFloat(eff.y) * plotRect.height,
+                        width: CGFloat(eff.width) * plotRect.width,
+                        height: CGFloat(eff.height) * plotRect.height
                     )
                     let effPath = Path(effFrame)
                     ctx.fill(effPath, with: .color(accentColor.opacity(0.10)))
@@ -277,8 +277,8 @@ struct AreaEditorCanvas: View {
 
                 // Live pen cursor indicator.
                 if let cursor = liveCursor {
-                    let cx = plotRect.minX + min(max(cursor.x, 0), 1) * plotRect.width
-                    let cy = plotRect.minY + min(max(cursor.y, 0), 1) * plotRect.height
+                    let cx = plotRect.minX + CGFloat(min(max(cursor.x, 0), 1)) * plotRect.width
+                    let cy = plotRect.minY + CGFloat(min(max(cursor.y, 0), 1)) * plotRect.height
                     let r: CGFloat = cursor.tipDown ? 5 : 4
                     let dot = CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
                     ctx.fill(Path(ellipseIn: dot), with: .color(cursor.tipDown ? .green : .yellow))
