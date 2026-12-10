@@ -212,7 +212,7 @@ public enum UpdateReleaseHelper {
     public static let appName = "DecoMiniDriver"
     public static let assetPrefix = "DecoMiniDriver"
     public static let bundleID = "com.decominidriver.app"
-    public static let fallbackVersion = "1.1.0"
+    public static let fallbackVersion = "1.1.1"
     public static let tccServices: [TCCService] = [.accessibility, .listenEvent]
 
     public static var latestReleaseAPIURL: URL {

@@ -39,11 +39,11 @@ jobs:
           fi
           if [[ -z "$TAG" ]]; then
             DEFAULT_VER="$(sed -n 's/^VERSION="\${VERSION:-\([^"]*\)}"/\1/p' Scripts/build-app.sh | head -n 1)"
-            TAG="v${DEFAULT_VER:-1.1.0}"
+            TAG="v${DEFAULT_VER:-1.1.1}"
           fi
           VERSION="${TAG#v}"
           VERSION="${VERSION#V}"
-          BUILD_NUM="${GITHUB_RUN_NUMBER:-2}"
+          BUILD_NUM="${GITHUB_RUN_NUMBER:-3}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "build_number=${BUILD_NUM}" >> "$GITHUB_OUTPUT"

@@ -36,6 +36,170 @@ public struct TabletPointMetadata: Sendable {
     }
 }
 
+/// Single `flagsChanged` emission produced by `SyntheticModifierTracker`.
+public struct ModifierFlagsTransition: Sendable, Equatable {
+    public let modifier: ModifierKey
+    public let keyDown: Bool
+    public let flags: CGEventFlags
+
+    public init(modifier: ModifierKey, keyDown: Bool, flags: CGEventFlags) {
+        self.modifier = modifier
+        self.keyDown = keyDown
+        self.flags = flags
+    }
+}
+
+/// Pure, deterministic state machine for tracking synthetically injected modifier keys
+/// without feeding stale `.combinedSessionState` flags back into modifier release events.
+public struct SyntheticModifierTracker: Sendable {
+    public static let trackedModifierMask: CGEventFlags = [
+        .maskCommand, .maskShift, .maskAlternate, .maskControl, .maskSecondaryFn, .maskAlphaShift
+    ]
+
+    /// Grace period to ignore a just-released synthetic modifier bit while WindowServer
+    /// asynchronously flushes the `flagsChanged` clear into `.combinedSessionState`.
+    public let pendingClearWindow: TimeInterval
+
+    /// Reference count of active synthetic holds per modifier key.
+    private(set) public var heldModifiers: [ModifierKey: Int] = [:]
+
+    /// Modifiers that `EventInjector` itself synthetically pressed (and therefore owns releasing).
+    private(set) public var syntheticallyPressed: Set<ModifierKey> = []
+
+    /// Recently released synthetic modifiers keyed by expiration timestamp.
+    /// Entries drop as soon as `rawSystemFlags` clears that bit or `now >= deadline`.
+    private var pendingClearedDeadlines: [ModifierKey: TimeInterval] = [:]
+
+    public init(pendingClearWindow: TimeInterval = 0.08) {
+        self.pendingClearWindow = max(0, pendingClearWindow)
+    }
+
+    public var hasHeldModifiers: Bool {
+        !heldModifiers.isEmpty || !syntheticallyPressed.isEmpty
+    }
+
+    /// Effective flags for key, mouse, and scroll events: physical modifiers plus currently held synthetic modifiers.
+    public mutating func activeEventFlags(rawSystemFlags: CGEventFlags, now: TimeInterval) -> CGEventFlags {
+        let external = externalSystemFlags(rawSystemFlags: rawSystemFlags, now: now)
+        return external.union(heldModifierFlags())
+    }
+
+    /// Reference-counted synthetic modifier press.
+    /// Returns a `flagsChanged` transition when this press should assert the modifier synthetically.
+    public mutating func press(
+        _ modifier: ModifierKey,
+        rawSystemFlags: CGEventFlags,
+        now: TimeInterval
+    ) -> ModifierFlagsTransition? {
+        let external = externalSystemFlags(rawSystemFlags: rawSystemFlags, now: now)
+        let prev = heldModifiers[modifier, default: 0]
+        heldModifiers[modifier] = prev + 1
+        guard prev == 0 else { return nil }
+
+        // If the modifier is already held physically on an external keyboard, don't claim synthetic ownership.
+        guard !external.contains(modifier.cgFlag) else { return nil }
+
+        pendingClearedDeadlines.removeValue(forKey: modifier)
+        syntheticallyPressed.insert(modifier)
+        let flags = external.union(syntheticallyPressedFlags())
+        return ModifierFlagsTransition(modifier: modifier, keyDown: true, flags: flags)
+    }
+
+    /// Reference-counted synthetic modifier release.
+    /// Returns a `flagsChanged` transition clearing the modifier bit when we synthetically pressed it.
+    public mutating func release(
+        _ modifier: ModifierKey,
+        rawSystemFlags: CGEventFlags,
+        now: TimeInterval
+    ) -> ModifierFlagsTransition? {
+        guard let current = heldModifiers[modifier], current > 0 else { return nil }
+        let next = current - 1
+        if next > 0 {
+            heldModifiers[modifier] = next
+            return nil
+        }
+
+        heldModifiers.removeValue(forKey: modifier)
+        guard syntheticallyPressed.remove(modifier) != nil else {
+            return nil
+        }
+
+        if pendingClearWindow > 0 {
+            pendingClearedDeadlines[modifier] = now + pendingClearWindow
+        }
+        let external = externalSystemFlags(rawSystemFlags: rawSystemFlags, now: now, extraExcluded: modifier.cgFlag)
+        let flags = external.union(syntheticallyPressedFlags())
+        return ModifierFlagsTransition(modifier: modifier, keyDown: false, flags: flags)
+    }
+
+    /// Releases every remaining held or synthetically pressed modifier in reverse canonical order.
+    public mutating func releaseAll(
+        rawSystemFlags: CGEventFlags,
+        now: TimeInterval
+    ) -> [ModifierFlagsTransition] {
+        heldModifiers.removeAll()
+        let toRelease = ModifierKey.displayOrder.reversed().filter { syntheticallyPressed.contains($0) }
+        guard !toRelease.isEmpty else { return [] }
+
+        var transitions: [ModifierFlagsTransition] = []
+        transitions.reserveCapacity(toRelease.count)
+        var releasedThisSweep = CGEventFlags()
+
+        for modifier in toRelease {
+            syntheticallyPressed.remove(modifier)
+            releasedThisSweep.insert(modifier.cgFlag)
+            if pendingClearWindow > 0 {
+                pendingClearedDeadlines[modifier] = now + pendingClearWindow
+            }
+            let external = externalSystemFlags(rawSystemFlags: rawSystemFlags, now: now, extraExcluded: releasedThisSweep)
+            let flags = external.union(syntheticallyPressedFlags())
+            transitions.append(ModifierFlagsTransition(modifier: modifier, keyDown: false, flags: flags))
+        }
+        return transitions
+    }
+
+    private mutating func externalSystemFlags(
+        rawSystemFlags: CGEventFlags,
+        now: TimeInterval,
+        extraExcluded: CGEventFlags = []
+    ) -> CGEventFlags {
+        let cleanSystem = rawSystemFlags.intersection(Self.trackedModifierMask)
+
+        if !pendingClearedDeadlines.isEmpty {
+            for (mod, deadline) in pendingClearedDeadlines {
+                if !cleanSystem.contains(mod.cgFlag) || now >= deadline {
+                    pendingClearedDeadlines.removeValue(forKey: mod)
+                }
+            }
+        }
+
+        var excluded = extraExcluded
+        for mod in syntheticallyPressed {
+            excluded.insert(mod.cgFlag)
+        }
+        for mod in pendingClearedDeadlines.keys {
+            excluded.insert(mod.cgFlag)
+        }
+        return cleanSystem.subtracting(excluded)
+    }
+
+    private func heldModifierFlags() -> CGEventFlags {
+        var flags = CGEventFlags()
+        for (mod, count) in heldModifiers where count > 0 {
+            flags.insert(mod.cgFlag)
+        }
+        return flags
+    }
+
+    private func syntheticallyPressedFlags() -> CGEventFlags {
+        var flags = CGEventFlags()
+        for mod in syntheticallyPressed {
+            flags.insert(mod.cgFlag)
+        }
+        return flags
+    }
+}
+
 /// Synthesizes macOS `CGEvent`s for absolute/relative tablet pointers (with pressure, tilt,
 /// eraser, and proximity metadata), mouse buttons, scrolling, and keyboard shortcuts.
 ///
@@ -62,7 +226,7 @@ public final class EventInjector {
     private var tipHoldingLeft = false
 
     // Reference-counted synthetic keyboard modifiers and key codes.
-    private var heldModifiers: [ModifierKey: Int] = [:]
+    private var modifierTracker = SyntheticModifierTracker()
     private var heldKeyCodes: [UInt16: Int] = [:]
 
     // Double-click tracking for stylus tip taps.
@@ -453,16 +617,16 @@ public final class EventInjector {
         releaseTipIfNeeded()
 
         // Safety sweep in case any counter remained positive.
+        let now = ProcessInfo.processInfo.systemUptime
         for (keyCode, count) in heldKeyCodes where count > 0 {
-            postKeyEvent(virtualKey: keyCode, keyDown: false, flags: systemModifierFlags())
+            postKeyEvent(virtualKey: keyCode, keyDown: false, flags: activeEventFlags(now: now))
         }
         heldKeyCodes.removeAll()
 
-        if !heldModifiers.isEmpty {
-            let mods = Array(heldModifiers.keys)
-            heldModifiers.removeAll()
-            for mod in mods {
-                postFlagsChanged(modifier: mod, flags: systemModifierFlags())
+        if modifierTracker.hasHeldModifiers {
+            let transitions = modifierTracker.releaseAll(rawSystemFlags: systemModifierFlags(), now: now)
+            for transition in transitions {
+                postFlagsChanged(modifier: transition.modifier, keyDown: transition.keyDown, flags: transition.flags)
             }
         }
 
@@ -479,11 +643,11 @@ public final class EventInjector {
     private func pressShortcut(_ shortcut: KeyShortcut) {
         guard !shortcut.isEmpty else { return }
 
-        for mod in shortcut.modifiers {
-            let prev = heldModifiers[mod, default: 0]
-            heldModifiers[mod] = prev + 1
-            if prev == 0 {
-                postFlagsChanged(modifier: mod, flags: activeEventFlags())
+        let now = ProcessInfo.processInfo.systemUptime
+        let orderedModifiers = ModifierKey.displayOrder.filter { shortcut.modifiers.contains($0) }
+        for mod in orderedModifiers {
+            if let transition = modifierTracker.press(mod, rawSystemFlags: systemModifierFlags(), now: now) {
+                postFlagsChanged(modifier: transition.modifier, keyDown: transition.keyDown, flags: transition.flags)
             }
         }
 
@@ -491,7 +655,7 @@ public final class EventInjector {
             let prev = heldKeyCodes[keyCode, default: 0]
             heldKeyCodes[keyCode] = prev + 1
             if prev == 0 {
-                postKeyEvent(virtualKey: keyCode, keyDown: true, flags: activeEventFlags())
+                postKeyEvent(virtualKey: keyCode, keyDown: true, flags: activeEventFlags(now: now))
             }
         }
     }
@@ -499,23 +663,21 @@ public final class EventInjector {
     private func releaseShortcut(_ shortcut: KeyShortcut) {
         guard !shortcut.isEmpty else { return }
 
+        let now = ProcessInfo.processInfo.systemUptime
         if let keyCode = shortcut.keyCode {
             let next = max(heldKeyCodes[keyCode, default: 0] - 1, 0)
             if next == 0 {
                 heldKeyCodes.removeValue(forKey: keyCode)
-                postKeyEvent(virtualKey: keyCode, keyDown: false, flags: activeEventFlags())
+                postKeyEvent(virtualKey: keyCode, keyDown: false, flags: activeEventFlags(now: now))
             } else {
                 heldKeyCodes[keyCode] = next
             }
         }
 
-        for mod in shortcut.modifiers.reversed() {
-            let next = max(heldModifiers[mod, default: 0] - 1, 0)
-            if next == 0 {
-                heldModifiers.removeValue(forKey: mod)
-                postFlagsChanged(modifier: mod, flags: activeEventFlags())
-            } else {
-                heldModifiers[mod] = next
+        let orderedModifiers = ModifierKey.displayOrder.filter { shortcut.modifiers.contains($0) }
+        for mod in orderedModifiers.reversed() {
+            if let transition = modifierTracker.release(mod, rawSystemFlags: systemModifierFlags(), now: now) {
+                postFlagsChanged(modifier: transition.modifier, keyDown: transition.keyDown, flags: transition.flags)
             }
         }
     }
@@ -526,24 +688,19 @@ public final class EventInjector {
         event.post(tap: tapLocation)
     }
 
-    private func postFlagsChanged(modifier: ModifierKey, flags: CGEventFlags) {
-        guard let event = CGEvent(keyboardEventSource: eventSource, virtualKey: modifier.virtualKeyCode, keyDown: false) else { return }
+    private func postFlagsChanged(modifier: ModifierKey, keyDown: Bool, flags: CGEventFlags) {
+        guard let event = CGEvent(keyboardEventSource: eventSource, virtualKey: modifier.virtualKeyCode, keyDown: keyDown) else { return }
         event.type = .flagsChanged
         event.flags = flags
         event.post(tap: tapLocation)
     }
 
     private func systemModifierFlags() -> CGEventFlags {
-        let mask: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate, .maskControl, .maskSecondaryFn, .maskAlphaShift]
-        return CGEventSource.flagsState(.combinedSessionState).intersection(mask)
+        CGEventSource.flagsState(.combinedSessionState).intersection(SyntheticModifierTracker.trackedModifierMask)
     }
 
-    private func activeEventFlags() -> CGEventFlags {
-        var flags = systemModifierFlags()
-        for (mod, count) in heldModifiers where count > 0 {
-            flags.insert(mod.cgFlag)
-        }
-        return flags
+    private func activeEventFlags(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> CGEventFlags {
+        modifierTracker.activeEventFlags(rawSystemFlags: systemModifierFlags(), now: now)
     }
 
     // MARK: - Mouse Helpers

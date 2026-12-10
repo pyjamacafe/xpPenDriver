@@ -475,3 +475,119 @@ final class UpdateReleaseHelperTests: XCTestCase {
         XCTAssertTrue(appleScript.contains("'\\\\''"))
     }
 }
+
+final class SyntheticModifierTrackerTests: XCTestCase {
+    func testMultiModifierPressAndReleaseClearsStaleSystemFlags() {
+        var tracker = SyntheticModifierTracker(pendingClearWindow: 0.08)
+
+        // Press Shift + Command (e.g. Pen Button 1 bound to ⇧⌘A).
+        let shiftDown = tracker.press(.shift, rawSystemFlags: [], now: 10.000)
+        XCTAssertEqual(shiftDown, ModifierFlagsTransition(modifier: .shift, keyDown: true, flags: [.maskShift]))
+
+        let cmdDown = tracker.press(.command, rawSystemFlags: [.maskShift], now: 10.000)
+        XCTAssertEqual(cmdDown, ModifierFlagsTransition(modifier: .command, keyDown: true, flags: [.maskShift, .maskCommand]))
+
+        // Key down/up while held sees Shift + Command.
+        XCTAssertEqual(
+            tracker.activeEventFlags(rawSystemFlags: [.maskShift, .maskCommand], now: 10.010),
+            [.maskShift, .maskCommand]
+        )
+
+        // Release in reverse order while .combinedSessionState still reports stale Shift + Command.
+        let cmdUp = tracker.release(.command, rawSystemFlags: [.maskShift, .maskCommand], now: 10.040)
+        XCTAssertEqual(cmdUp, ModifierFlagsTransition(modifier: .command, keyDown: false, flags: [.maskShift]))
+
+        let shiftUp = tracker.release(.shift, rawSystemFlags: [.maskShift, .maskCommand], now: 10.040)
+        XCTAssertEqual(shiftUp, ModifierFlagsTransition(modifier: .shift, keyDown: false, flags: []))
+
+        // Immediately after release (WindowServer hasn't flushed yet), mouseMoved must NOT get stale mods=SM.
+        XCTAssertEqual(
+            tracker.activeEventFlags(rawSystemFlags: [.maskShift, .maskCommand], now: 10.044),
+            []
+        )
+
+        // Once WindowServer flushes to [], pending-clear markers drop immediately and physical Shift works right away.
+        XCTAssertEqual(tracker.activeEventFlags(rawSystemFlags: [], now: 10.048), [])
+        XCTAssertEqual(tracker.activeEventFlags(rawSystemFlags: [.maskShift], now: 10.055), [.maskShift])
+    }
+
+    func testReleasePreservesPhysicallyHeldModifiers() {
+        var tracker = SyntheticModifierTracker(pendingClearWindow: 0.08)
+
+        // Physical Option is already held by user on keyboard.
+        let shiftDown = tracker.press(.shift, rawSystemFlags: [.maskAlternate], now: 1.000)
+        XCTAssertEqual(shiftDown?.flags, [.maskAlternate, .maskShift])
+
+        let cmdDown = tracker.press(.command, rawSystemFlags: [.maskAlternate, .maskShift], now: 1.000)
+        XCTAssertEqual(cmdDown?.flags, [.maskAlternate, .maskShift, .maskCommand])
+
+        // Releasing synthetic Cmd and Shift preserves physical Option even with stale combinedSessionState.
+        let cmdUp = tracker.release(.command, rawSystemFlags: [.maskAlternate, .maskShift, .maskCommand], now: 1.050)
+        XCTAssertEqual(cmdUp?.flags, [.maskAlternate, .maskShift])
+
+        let shiftUp = tracker.release(.shift, rawSystemFlags: [.maskAlternate, .maskShift, .maskCommand], now: 1.050)
+        XCTAssertEqual(shiftUp?.flags, [.maskAlternate])
+
+        XCTAssertEqual(
+            tracker.activeEventFlags(rawSystemFlags: [.maskAlternate, .maskShift, .maskCommand], now: 1.055),
+            [.maskAlternate]
+        )
+    }
+
+    func testPhysicallyHeldModifierIsNotHijackedOrReasserted() {
+        var tracker = SyntheticModifierTracker(pendingClearWindow: 0.08)
+
+        // User physically holds Shift, then presses tablet ⇧⌘A.
+        XCTAssertNil(tracker.press(.shift, rawSystemFlags: [.maskShift], now: 2.000))
+        let cmdDown = tracker.press(.command, rawSystemFlags: [.maskShift], now: 2.000)
+        XCTAssertEqual(cmdDown, ModifierFlagsTransition(modifier: .command, keyDown: true, flags: [.maskShift, .maskCommand]))
+
+        // User releases physical Shift BEFORE releasing tablet ⇧⌘A (raw system only has our synthetic Cmd).
+        let cmdUp = tracker.release(.command, rawSystemFlags: [.maskCommand], now: 2.040)
+        XCTAssertEqual(cmdUp, ModifierFlagsTransition(modifier: .command, keyDown: false, flags: []))
+        XCTAssertNil(tracker.release(.shift, rawSystemFlags: [], now: 2.040))
+    }
+
+    func testOverlappingShortcutsShareModifierRefCount() {
+        var tracker = SyntheticModifierTracker(pendingClearWindow: 0.08)
+
+        // Hold K5 (⌘Z)
+        let cmdDown = tracker.press(.command, rawSystemFlags: [], now: 3.000)
+        XCTAssertEqual(cmdDown?.flags, [.maskCommand])
+
+        // Also press K6 (⇧⌘Z)
+        let shiftDown = tracker.press(.shift, rawSystemFlags: [.maskCommand], now: 3.010)
+        XCTAssertEqual(shiftDown?.flags, [.maskCommand, .maskShift])
+        XCTAssertNil(tracker.press(.command, rawSystemFlags: [.maskCommand, .maskShift], now: 3.010))
+
+        // Release K6: Cmd refcount drops 2 -> 1 (stays down), Shift clears to [.maskCommand].
+        XCTAssertNil(tracker.release(.command, rawSystemFlags: [.maskCommand, .maskShift], now: 3.030))
+        let shiftUp = tracker.release(.shift, rawSystemFlags: [.maskCommand, .maskShift], now: 3.030)
+        XCTAssertEqual(shiftUp, ModifierFlagsTransition(modifier: .shift, keyDown: false, flags: [.maskCommand]))
+
+        // Release K5: Cmd refcount drops 1 -> 0 and clears to [].
+        let cmdUp = tracker.release(.command, rawSystemFlags: [.maskCommand], now: 3.060)
+        XCTAssertEqual(cmdUp, ModifierFlagsTransition(modifier: .command, keyDown: false, flags: []))
+    }
+
+    func testReleaseAllSweepsRemainingSyntheticModifiersCleanly() {
+        var tracker = SyntheticModifierTracker(pendingClearWindow: 0.08)
+
+        _ = tracker.press(.shift, rawSystemFlags: [.maskControl], now: 5.000)
+        _ = tracker.press(.command, rawSystemFlags: [.maskControl, .maskShift], now: 5.000)
+
+        let transitions = tracker.releaseAll(
+            rawSystemFlags: [.maskControl, .maskShift, .maskCommand],
+            now: 5.050
+        )
+        XCTAssertEqual(transitions, [
+            ModifierFlagsTransition(modifier: .command, keyDown: false, flags: [.maskControl, .maskShift]),
+            ModifierFlagsTransition(modifier: .shift, keyDown: false, flags: [.maskControl])
+        ])
+        XCTAssertFalse(tracker.hasHeldModifiers)
+        XCTAssertEqual(
+            tracker.activeEventFlags(rawSystemFlags: [.maskControl, .maskShift, .maskCommand], now: 5.055),
+            [.maskControl]
+        )
+    }
+}
