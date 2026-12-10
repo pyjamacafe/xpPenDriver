@@ -1,0 +1,11 @@
+.DS_Store
+/.build
+/.swiftpm
+/build
+/dist
+/*.xcodeproj
+/Package.resolved
+DerivedData/
+*.xcworkspace/xcuserdata/
+*.xcuserstate
+HANDOFF.md
