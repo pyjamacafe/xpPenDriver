@@ -59,6 +59,19 @@ struct MenuBarView: View {
                     Text(statusSubtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if let bat = viewModel.telemetry.battery {
+                        HStack(spacing: 3) {
+                            Image(systemName: bat.symbolName)
+                            Text(bat.compactText)
+                                .monospacedDigit()
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(batteryTint(for: bat).opacity(0.16)))
+                        .foregroundStyle(batteryTint(for: bat))
+                        .help("Battery: \(bat.displayText) via \(bat.source.rawValue)")
+                    }
                     if viewModel.telemetry.reportRateHz > 5 {
                         Text("\(Int(viewModel.telemetry.reportRateHz.rounded())) Hz")
                             .font(.caption2.monospacedDigit())
@@ -358,6 +371,13 @@ struct MenuBarView: View {
         if !viewModel.config.driverEnabled { return .gray }
         if viewModel.config.dryRunMode { return .orange }
         if viewModel.telemetry.connectedDevice?.initReportSucceeded == false { return .red }
+        return .green
+    }
+
+    private func batteryTint(for status: BatteryStatus) -> Color {
+        if status.isCharging == true { return .green }
+        if status.isCritical { return .red }
+        if status.isLow { return .orange }
         return .green
     }
 

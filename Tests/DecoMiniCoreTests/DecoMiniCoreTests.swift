@@ -723,4 +723,48 @@ final class DecoMWProtocolTests: XCTestCase {
         XCTAssertEqual(ptr.rawPressure, 8191)
         XCTAssertTrue(ptr.tipSwitch)
     }
+
+    func testVendorBatteryReportAndBluetoothGATTBatteryParsing() {
+        // Real captured XP-Pen Deco LW/MW battery heartbeat: 02 F2 01 64 01 ... (100%, charging)
+        let chargingPacket: [UInt8] = [0x02, 0xF2, 0x01, 0x64, 0x01, 0x00, 0x00, 0x08, 0x01, 0x40, 0x00, 0x00]
+        guard case .battery(let charging) = HIDReportParser.parse(chargingPacket, spec: .decoMW) else {
+            return XCTFail("Expected battery packet for 02 F2 01 64 01")
+        }
+        XCTAssertEqual(charging.percentage, 100)
+        XCTAssertTrue(charging.isCharging)
+        XCTAssertEqual(HIDReportParser.describe(.battery(charging)), "BATTERY 100% (charging)")
+
+        // Discharging at 18% (0x12).
+        let lowPacket: [UInt8] = [0x02, 0xF2, 0x01, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        guard case .battery(let low) = HIDReportParser.parse(lowPacket, spec: .decoMW) else {
+            return XCTFail("Expected discharging battery packet")
+        }
+        XCTAssertEqual(low.percentage, 18)
+        XCTAssertFalse(low.isCharging)
+        XCTAssertEqual(HIDReportParser.describe(.battery(low)), "BATTERY 18%")
+
+        // Pure 0xF2 idle heartbeat (sub-byte != 0x01) remains .idle.
+        let idlePacket: [UInt8] = [0x02, 0xF2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        XCTAssertEqual(HIDReportParser.parse(idlePacket, spec: .decoMW), .idle(status: 0xF2))
+
+        // CoreBluetooth GATT 0x2A19 1-byte battery level parsing.
+        XCTAssertEqual(BluetoothBatteryReader.parseBatteryLevelData(Data([0])), 0)
+        XCTAssertEqual(BluetoothBatteryReader.parseBatteryLevelData(Data([73])), 73)
+        XCTAssertEqual(BluetoothBatteryReader.parseBatteryLevelData(Data([100])), 100)
+        XCTAssertNil(BluetoothBatteryReader.parseBatteryLevelData(Data([101])))
+        XCTAssertNil(BluetoothBatteryReader.parseBatteryLevelData(Data()))
+
+        // BatteryStatus UI presentation helpers.
+        let lowStatus = BatteryStatus(percentage: 15, isCharging: false, source: .bluetoothGATT)
+        XCTAssertTrue(lowStatus.isLow)
+        XCTAssertFalse(lowStatus.isCritical)
+        XCTAssertEqual(lowStatus.symbolName, "battery.25")
+        XCTAssertEqual(lowStatus.displayText, "15%")
+
+        let chargingStatus = BatteryStatus(percentage: 10, isCharging: true, source: .vendorHID)
+        XCTAssertFalse(chargingStatus.isLow)
+        XCTAssertFalse(chargingStatus.isCritical)
+        XCTAssertEqual(chargingStatus.symbolName, "battery.100.bolt")
+        XCTAssertEqual(chargingStatus.displayText, "10% (Charging)")
+    }
 }

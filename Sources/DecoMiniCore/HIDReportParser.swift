@@ -94,11 +94,25 @@ public struct HIDKeyboardReport: Sendable, Equatable {
     }
 }
 
+/// Decoded XP-Pen vendor battery telemetry report (`02 F2 01 <percent> <charging>`).
+public struct BatteryReport: Sendable, Equatable {
+    public let percentage: Int
+    public let isCharging: Bool
+    public let statusByte: UInt8
+
+    public init(percentage: Int, isCharging: Bool, statusByte: UInt8 = 0xF2) {
+        self.percentage = min(max(percentage, 0), 100)
+        self.isCharging = isCharging
+        self.statusByte = statusByte
+    }
+}
+
 /// High-level packet classification produced by `HIDReportParser`.
 public enum TabletPacket: Sendable, Equatable {
     case pen(PenReport)
     case aux(AuxReport)
     case hidKeyboard(HIDKeyboardReport)
+    case battery(BatteryReport)
     case outOfRange
     case initEcho(status: UInt8)
     case idle(status: UInt8)
@@ -242,7 +256,14 @@ public enum HIDReportParser {
         switch status {
         case 0xC0, 0x80:
             return .outOfRange
-        case 0xF2, 0xF8:
+        case 0xF2:
+            // Wireless XP-Pen models (Deco MW / Deco LW / Deco Pro Wireless) broadcast battery
+            // telemetry every ~5s as `02 F2 01 <percent 0..100> <charging 0/1> ...`.
+            if report.count >= 5 && report[2] == 0x01 && report[3] <= 100 {
+                return .battery(BatteryReport(percentage: Int(report[3]), isCharging: report[4] != 0, statusByte: status))
+            }
+            return .idle(status: status)
+        case 0xF8:
             return .idle(status: status)
         case 0xF0, 0xF1:
             var mask = UInt32(report[2])
@@ -414,6 +435,8 @@ public enum HIDReportParser {
             }
             let rawCodes = kb.usageCodes.map { String(format: "0x%02X", $0) }.joined(separator: ",")
             return String(format: "BLE_KEY mod=0x%02X keys=[%@]", kb.modifierMask, rawCodes)
+        case .battery(let b):
+            return "BATTERY \(b.percentage)%\(b.isCharging ? " (charging)" : "")"
         case .outOfRange:
             return "OUT_OF_RANGE"
         case .initEcho(let s):

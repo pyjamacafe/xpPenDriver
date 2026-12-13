@@ -33,6 +33,70 @@ public enum HIDProtocolKind: String, Codable, Sendable, Equatable, Hashable {
     case standardHIDDigitizer
 }
 
+/// Source that reported a tablet's battery telemetry.
+public enum BatterySource: String, Codable, Sendable, Equatable, Hashable {
+    case vendorHID = "Vendor HID"
+    case ioKit = "IOKit HID"
+    case bluetoothGATT = "Bluetooth GATT"
+}
+
+/// Live battery level telemetry for battery-powered tablets (e.g. XP-Pen Deco MW).
+public struct BatteryStatus: Sendable, Equatable, Hashable {
+    /// Remaining charge percentage (`0...100`).
+    public let percentage: Int
+    /// `true` when charging, `false` when discharging, or `nil` if the source only exposes percentage.
+    public let isCharging: Bool?
+    /// Transport/source that produced this reading.
+    public let source: BatterySource
+    /// `ProcessInfo.processInfo.systemUptime` timestamp of the reading.
+    public let updatedAt: TimeInterval
+
+    public init(
+        percentage: Int,
+        isCharging: Bool? = nil,
+        source: BatterySource,
+        updatedAt: TimeInterval = 0
+    ) {
+        self.percentage = min(max(percentage, 0), 100)
+        self.isCharging = isCharging
+        self.source = source
+        self.updatedAt = updatedAt
+    }
+
+    public var isLow: Bool {
+        percentage <= 20 && isCharging != true
+    }
+
+    public var isCritical: Bool {
+        percentage <= 10 && isCharging != true
+    }
+
+    /// SF Symbol name compatible with macOS 14+.
+    public var symbolName: String {
+        if isCharging == true {
+            return "battery.100.bolt"
+        }
+        switch percentage {
+        case 88...100: return "battery.100"
+        case 63..<88: return "battery.75"
+        case 38..<63: return "battery.50"
+        case 13..<38: return "battery.25"
+        default: return "battery.0"
+        }
+    }
+
+    public var displayText: String {
+        if isCharging == true {
+            return "\(percentage)% (Charging)"
+        }
+        return "\(percentage)%"
+    }
+
+    public var compactText: String {
+        "\(percentage)%"
+    }
+}
+
 /// Static hardware specifications for supported XP-Pen Deco models (USB and Bluetooth LE).
 public struct DeviceSpec: Sendable, Equatable, Hashable, Codable {
     public let name: String
@@ -48,6 +112,7 @@ public struct DeviceSpec: Sendable, Equatable, Hashable, Codable {
     public let outputReportID: UInt8
     public let initReportBytes: [UInt8]
     public let prefersExclusiveSeize: Bool
+    public let hasBattery: Bool
 
     /// Physical active drawing area in millimeters.
     public let widthMM: Double
@@ -83,6 +148,7 @@ public struct DeviceSpec: Sendable, Equatable, Hashable, Codable {
         outputReportID: UInt8 = 0x02,
         initReportBytes: [UInt8] = [0x02, 0xB0, 0x04],
         prefersExclusiveSeize: Bool = false,
+        hasBattery: Bool = false,
         widthMM: Double,
         heightMM: Double,
         maxX: UInt32,
@@ -106,6 +172,7 @@ public struct DeviceSpec: Sendable, Equatable, Hashable, Codable {
         self.outputReportID = outputReportID
         self.initReportBytes = initReportBytes
         self.prefersExclusiveSeize = prefersExclusiveSeize
+        self.hasBattery = hasBattery
         self.widthMM = widthMM
         self.heightMM = heightMM
         self.maxX = maxX
@@ -196,6 +263,7 @@ public struct DeviceSpec: Sendable, Equatable, Hashable, Codable {
         outputReportID: 0x02,
         initReportBytes: [0x02, 0xB0, 0x04],
         prefersExclusiveSeize: false,
+        hasBattery: true,
         widthMM: 203.2,
         heightMM: 127.0,
         maxX: 40640,
@@ -219,6 +287,7 @@ public struct DeviceSpec: Sendable, Equatable, Hashable, Codable {
         outputReportID: 0x00,
         initReportBytes: [],
         prefersExclusiveSeize: true,
+        hasBattery: true,
         widthMM: 203.2,
         heightMM: 127.0,
         maxX: 22352, // 0x5750 from BLE HID report descriptor
@@ -272,6 +341,7 @@ public struct ConnectedDeviceInfo: Sendable, Equatable {
     public let productString: String
     public let manufacturerString: String
     public let transportString: String
+    public let physicalDeviceUniqueID: String?
     public let locationID: Int
     public let maxInputReportSize: Int
     public let maxOutputReportSize: Int
@@ -285,6 +355,7 @@ public struct ConnectedDeviceInfo: Sendable, Equatable {
         productString: String,
         manufacturerString: String,
         transportString: String? = nil,
+        physicalDeviceUniqueID: String? = nil,
         locationID: Int,
         maxInputReportSize: Int,
         maxOutputReportSize: Int,
@@ -297,6 +368,7 @@ public struct ConnectedDeviceInfo: Sendable, Equatable {
         self.productString = productString
         self.manufacturerString = manufacturerString
         self.transportString = transportString ?? spec.transport.displayName
+        self.physicalDeviceUniqueID = physicalDeviceUniqueID
         self.locationID = locationID
         self.maxInputReportSize = maxInputReportSize
         self.maxOutputReportSize = maxOutputReportSize

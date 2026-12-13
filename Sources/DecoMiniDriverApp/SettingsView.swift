@@ -527,6 +527,19 @@ struct OverviewTabView: View {
                 tint: heroStatus.color == .secondary ? .accentColor : heroStatus.color
             ) {
                 HStack(spacing: 10) {
+                    if let bat = viewModel.telemetry.battery {
+                        HStack(spacing: 4) {
+                            Image(systemName: bat.symbolName)
+                            Text(bat.compactText)
+                                .monospacedDigit()
+                        }
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Capsule().fill(batteryTint(for: bat).opacity(0.16)))
+                        .foregroundStyle(batteryTint(for: bat))
+                        .help("Battery: \(bat.displayText) via \(bat.source.rawValue)")
+                    }
                     StatusBadgePill(text: heroStatus.label.uppercased(), color: heroStatus.color)
                     Toggle("Enable driver", isOn: Binding(
                         get: { viewModel.config.driverEnabled },
@@ -553,6 +566,13 @@ struct OverviewTabView: View {
                             }
                             specCell("Open Mode", dev.seized ? "Exclusive (Seized)" : "Shared")
                             specCell("Live Poll Rate", viewModel.telemetry.reportRateHz > 1 ? String(format: "%.0f Hz", viewModel.telemetry.reportRateHz) : "Idle")
+                            if dev.spec.hasBattery || viewModel.telemetry.battery != nil {
+                                if let bat = viewModel.telemetry.battery {
+                                    specCell("Battery", bat.displayText, tint: batteryTint(for: bat))
+                                } else {
+                                    specCell("Battery", "Reading…")
+                                }
+                            }
                         }
 
                         HStack(spacing: 8) {
@@ -563,6 +583,9 @@ struct OverviewTabView: View {
                                     specCell("\(dev.spec.transport.displayName) VID:PID", dev.spec.hexIdentifier)
                                     specCell("HID Usage", dev.spec.usageSummary)
                                     specCell("Report Sizes", "In \(dev.maxInputReportSize)B • Out \(dev.maxOutputReportSize)B")
+                                    if let bat = viewModel.telemetry.battery {
+                                        specCell("Battery Source", bat.source.rawValue)
+                                    }
                                 }
                                 .padding(.top, 6)
                             }
@@ -574,6 +597,11 @@ struct OverviewTabView: View {
                             if dev.spec.requiresInitReport {
                                 Button("Re-send Init Packet") {
                                     viewModel.reinitializeDevice()
+                                }
+                            }
+                            if dev.spec.hasBattery {
+                                Button("Refresh Battery") {
+                                    viewModel.refreshBattery()
                                 }
                             }
                             Button("Reconnect HID") {
@@ -1121,6 +1149,13 @@ struct OverviewTabView: View {
                 .controlSize(.small)
             }
         }
+    }
+
+    private func batteryTint(for status: BatteryStatus) -> Color {
+        if status.isCharging == true { return .green }
+        if status.isCritical { return .red }
+        if status.isLow { return .orange }
+        return .green
     }
 
     private func inputMonitoringSymbol(for state: InputMonitoringState) -> String {

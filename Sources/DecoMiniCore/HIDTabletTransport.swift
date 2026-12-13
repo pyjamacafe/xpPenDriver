@@ -9,10 +9,12 @@ public protocol HIDTabletTransportDelegate: AnyObject, Sendable {
     func transport(_ transport: HIDTabletTransport, didReceiveReport report: [UInt8], reportID: UInt8, timestamp: TimeInterval)
     func transport(_ transport: HIDTabletTransport, didEncounterMessage message: String, isError: Bool)
     func transport(_ transport: HIDTabletTransport, didUpdateAccessDenied denied: Bool)
+    func transport(_ transport: HIDTabletTransport, didUpdateBattery status: BatteryStatus)
 }
 
 public extension HIDTabletTransportDelegate {
     func transport(_ transport: HIDTabletTransport, didUpdateAccessDenied denied: Bool) {}
+    func transport(_ transport: HIDTabletTransport, didUpdateBattery status: BatteryStatus) {}
 }
 
 /// Manages the native `IOHIDManager` connection to supported XP-Pen Deco HID interfaces
@@ -187,6 +189,7 @@ public final class HIDTabletTransport: @unchecked Sendable {
                     productString: old.productString,
                     manufacturerString: old.manufacturerString,
                     transportString: old.transportString,
+                    physicalDeviceUniqueID: old.physicalDeviceUniqueID,
                     locationID: old.locationID,
                     maxInputReportSize: old.maxInputReportSize,
                     maxOutputReportSize: old.maxOutputReportSize,
@@ -197,6 +200,22 @@ public final class HIDTabletTransport: @unchecked Sendable {
                 )
                 self.activeInfo = updated
                 self.delegate?.transport(self, didConnect: updated)
+            }
+        }
+        CFRunLoopWakeUp(rl)
+    }
+
+    /// Queries the active IOHIDDevice / IORegistry tree for macOS-exposed `"BatteryPercent"` telemetry.
+    public func refreshBattery() {
+        stateLock.lock()
+        let rl = runLoop
+        stateLock.unlock()
+        guard let rl else { return }
+
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+            guard let self, let device = self.activeDevice else { return }
+            if let battery = self.readIOKitBatteryStatus(for: device) {
+                self.delegate?.transport(self, didUpdateBattery: battery)
             }
         }
         CFRunLoopWakeUp(rl)
@@ -405,6 +424,7 @@ public final class HIDTabletTransport: @unchecked Sendable {
         let product = stringProperty(device, key: kIOHIDProductKey) ?? spec.name
         let manufacturer = stringProperty(device, key: kIOHIDManufacturerKey) ?? "UGTABLET"
         let transportStr = stringProperty(device, key: kIOHIDTransportKey) ?? spec.transport.displayName
+        let uniqueID = stringProperty(device, key: kIOHIDPhysicalDeviceUniqueIDKey)
         let locationID = intProperty(device, key: kIOHIDLocationIDKey) ?? 0
         let reportInterval = intProperty(device, key: kIOHIDReportIntervalKey) ?? 0
 
@@ -446,6 +466,7 @@ public final class HIDTabletTransport: @unchecked Sendable {
             productString: product,
             manufacturerString: manufacturer,
             transportString: transportStr,
+            physicalDeviceUniqueID: uniqueID,
             locationID: locationID,
             maxInputReportSize: maxIn,
             maxOutputReportSize: maxOut,
@@ -456,6 +477,9 @@ public final class HIDTabletTransport: @unchecked Sendable {
         )
         activeInfo = info
         delegate?.transport(self, didConnect: info)
+        if let battery = readIOKitBatteryStatus(for: device) {
+            delegate?.transport(self, didUpdateBattery: battery)
+        }
     }
 
     fileprivate func handleDeviceRemoved(_ device: IOHIDDevice) {
@@ -579,6 +603,56 @@ public final class HIDTabletTransport: @unchecked Sendable {
     private func stringProperty(_ device: IOHIDDevice, key: String) -> String? {
         (IOHIDDeviceGetProperty(device, key as CFString) as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func readIOKitBatteryStatus(for device: IOHIDDevice) -> BatteryStatus? {
+        var percent: Int? = intProperty(device, key: "BatteryPercent")
+        var charging: Bool? = (IOHIDDeviceGetProperty(device, "BatteryCharging" as CFString) as? NSNumber)?.boolValue
+            ?? (IOHIDDeviceGetProperty(device, "Charging" as CFString) as? NSNumber)?.boolValue
+
+        let service = IOHIDDeviceGetService(device)
+        if service != IO_OBJECT_NULL {
+            if percent == nil {
+                let searchOptions: [IOOptionBits] = [
+                    IOOptionBits(kIORegistryIterateRecursively),
+                    IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
+                ]
+                for opt in searchOptions {
+                    if let val = IORegistryEntrySearchCFProperty(
+                        service,
+                        kIOServicePlane,
+                        "BatteryPercent" as CFString,
+                        kCFAllocatorDefault,
+                        opt
+                    ) as? NSNumber {
+                        percent = val.intValue
+                        break
+                    }
+                }
+            }
+            if charging == nil {
+                for key in ["BatteryCharging", "Charging"] {
+                    if let val = IORegistryEntrySearchCFProperty(
+                        service,
+                        kIOServicePlane,
+                        key as CFString,
+                        kCFAllocatorDefault,
+                        IOOptionBits(kIORegistryIterateRecursively)
+                    ) as? NSNumber {
+                        charging = val.boolValue
+                        break
+                    }
+                }
+            }
+        }
+
+        guard let pct = percent, (0...100).contains(pct) else { return nil }
+        return BatteryStatus(
+            percentage: pct,
+            isCharging: charging,
+            source: .ioKit,
+            updatedAt: ProcessInfo.processInfo.systemUptime
+        )
     }
 
     public static func formatIOReturn(_ code: IOReturn) -> String {

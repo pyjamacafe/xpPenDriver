@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="DecoMiniDriver"
 BUNDLE_ID="com.decominidriver.app"
-VERSION="${VERSION:-1.2.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-4}"
+VERSION="${VERSION:-1.3.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-5}"
 DIST_DIR="$ROOT_DIR/dist"
 APP_DIR="$DIST_DIR/${APP_NAME}.app"
 CONTENTS_DIR="$APP_DIR/Contents"
@@ -182,8 +182,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>DecoMiniDriver reads the battery level of connected Bluetooth XP-Pen Deco tablets via the standard BLE Battery Service.</string>
     <key>NSInputMonitoringUsageDescription</key>
-    <string>DecoMiniDriver reads raw USB HID pen and express key reports from your XP-Pen Deco mini7 tablet.</string>
+    <string>DecoMiniDriver reads raw USB and Bluetooth HID pen and express key reports from your XP-Pen Deco tablet.</string>
 </dict>
 </plist>
 EOF

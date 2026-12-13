@@ -500,13 +500,36 @@ struct DiagnosticsTabView: View {
                 title: "Diagnostics & Test Pad",
                 subtitle: "Inspect live decoded telemetry, verify pressure/tilt injection, and capture raw reports"
             ) {
-                Button("Re-send Init (02 B0 04)") {
-                    viewModel.reinitializeDevice()
+                HStack(spacing: 8) {
+                    if spec.hasBattery {
+                        Button("Refresh Battery") {
+                            viewModel.refreshBattery()
+                        }
+                    }
+                    if spec.requiresInitReport {
+                        Button("Re-send Init (02 B0 04)") {
+                            viewModel.reinitializeDevice()
+                        }
+                    }
                 }
                 .controlSize(.small)
             }
 
             SettingsCard(title: "Live Decoded Telemetry", systemImage: "dot.radiowaves.left.and.right") {
+                if let bat = t.battery {
+                    HStack(spacing: 4) {
+                        Image(systemName: bat.symbolName)
+                        Text(bat.displayText)
+                            .monospacedDigit()
+                    }
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill((bat.isCritical ? Color.red : (bat.isLow ? Color.orange : Color.green)).opacity(0.16)))
+                    .foregroundStyle(bat.isCritical ? .red : (bat.isLow ? .orange : .green))
+                    .help("Battery via \(bat.source.rawValue)")
+                }
+            } content: {
                 HStack(alignment: .center, spacing: 18) {
                     VStack(alignment: .leading, spacing: 10) {
                         LazyVGrid(columns: [
@@ -640,6 +663,8 @@ struct DiagnosticsTabView: View {
 
     private func packetSummaryColor(_ summary: String) -> Color {
         if summary.hasPrefix("AUX") { return .green }
+        if summary.hasPrefix("BLE_KEY") { return .green }
+        if summary.hasPrefix("BATTERY") { return .teal }
         if summary.hasPrefix("PEN") { return .accentColor }
         if summary.hasPrefix("OUT") { return .orange }
         if summary.hasPrefix("INIT") { return .purple }

@@ -33,6 +33,8 @@ public struct LiveTelemetrySnapshot: Sendable, Equatable {
     public var totalPackets: UInt64 = 0
     /// Number of decoded user input packets (`.pen`, `.aux`, `.outOfRange`), excluding firmware init echoes.
     public var inputPackets: UInt64 = 0
+    /// Live battery level reported by wireless-capable tablets (via Vendor HID, IOKit, or Bluetooth GATT).
+    public var battery: BatteryStatus? = nil
     /// `true` if `IOHIDManager` / `IOHIDDevice` reported `kIOReturnNotPermitted`.
     public var hidAccessDenied: Bool = false
     public var lastStatusMessage: String?
@@ -76,6 +78,7 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
     private let outputsLock: OSAllocatedUnfairLock<SharedOutputs>
     private let transport: HIDTabletTransport
     private let injector = EventInjector()
+    private let bleBatteryReader = BluetoothBatteryReader()
 
     // Owned strictly on the HID processing thread.
     private var mapper = CoordinateMapper()
@@ -125,6 +128,9 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
             sendInitOnConnect: true
         )
         self.transport.delegate = self
+        self.bleBatteryReader.onBatteryUpdate = { [weak self] status in
+            self?.applyBatteryUpdate(status)
+        }
     }
 
     public func setCommandHandler(_ handler: (@Sendable (DriverCommand) -> Void)?) {
@@ -140,16 +146,24 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
     }
 
     public func stop() {
+        bleBatteryReader.stop()
         transport.stop()
         injector.releaseAll()
     }
 
     public func restartTransport() {
+        bleBatteryReader.stop()
         transport.restart()
     }
 
     public func reinitializeDevice() {
         transport.reinitializeDevice()
+    }
+
+    /// Re-queries IOKit and Bluetooth GATT battery services for the currently connected tablet.
+    public func refreshBattery() {
+        transport.refreshBattery()
+        bleBatteryReader.refresh()
     }
 
     public func updateConfiguration(_ config: DriverConfig, activeProfile: TabletProfile) {
@@ -202,6 +216,7 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
 
         outputsLock.withLock { state in
             state.telemetry.connectedDevice = info
+            state.telemetry.battery = nil
             state.telemetry.hidAccessDenied = false
             if !info.spec.requiresInitReport {
                 state.telemetry.lastStatusMessage = "Connected to \(info.spec.name) via \(info.transportString) (\(info.spec.hexIdentifier))"
@@ -213,14 +228,26 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
                 state.telemetry.lastStatusIsError = !info.initReportSucceeded
             }
         }
+
+        if info.spec.hasBattery && info.spec.transport == .bluetoothLE {
+            bleBatteryReader.startMonitoring(
+                productName: info.productString,
+                physicalDeviceUniqueID: info.physicalDeviceUniqueID
+            )
+        } else {
+            bleBatteryReader.stop()
+        }
+
         let handler = onDeviceChangeLock.withLock { $0 }
         handler?(info)
     }
 
     public func transportDidDisconnect(_ transport: HIDTabletTransport) {
+        bleBatteryReader.stop()
         resetInteractionState(releaseSyntheticEvents: true)
         outputsLock.withLock { state in
             state.telemetry.connectedDevice = nil
+            state.telemetry.battery = nil
             state.telemetry.inRange = false
             state.telemetry.tipDown = false
             state.telemetry.rawPressure = 0
@@ -247,6 +274,25 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
     public func transport(_ transport: HIDTabletTransport, didUpdateAccessDenied denied: Bool) {
         outputsLock.withLock { state in
             state.telemetry.hidAccessDenied = denied
+        }
+    }
+
+    public func transport(_ transport: HIDTabletTransport, didUpdateBattery status: BatteryStatus) {
+        applyBatteryUpdate(status)
+    }
+
+    private func applyBatteryUpdate(_ status: BatteryStatus) {
+        outputsLock.withLock { state in
+            guard state.telemetry.connectedDevice != nil else { return }
+            // Keep fresher vendor HID battery readings (which also include charging state)
+            // ahead of polled IOKit / GATT readings when both arrive concurrently.
+            if let existing = state.telemetry.battery,
+               existing.source == .vendorHID,
+               status.source != .vendorHID,
+               (status.updatedAt - existing.updatedAt) < 15.0 {
+                return
+            }
+            state.telemetry.battery = status
         }
     }
 
@@ -299,6 +345,21 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
         case .hidKeyboard(let kb):
             inputPacketCounter += 1
             processHIDKeyboardReport(kb, timestamp: timestamp, profile: inputs.activeProfile, shouldInject: shouldInject)
+
+        case .battery(let report):
+            let status = BatteryStatus(
+                percentage: report.percentage,
+                isCharging: report.isCharging,
+                source: .vendorHID,
+                updatedAt: timestamp
+            )
+            outputsLock.withLock { state in
+                state.telemetry.battery = status
+                state.telemetry.totalPackets = packetCounter
+                state.telemetry.inputPackets = inputPacketCounter
+                state.telemetry.hidAccessDenied = false
+                state.telemetry.reportRateHz = measuredRateHz
+            }
 
         case .outOfRange:
             inputPacketCounter += 1

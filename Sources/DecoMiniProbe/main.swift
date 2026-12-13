@@ -41,6 +41,11 @@ final class ProbeDelegate: HIDTabletTransportDelegate, @unchecked Sendable {
         print("[\(prefix)] \(message)")
         fflush(stdout)
     }
+
+    func transport(_ transport: HIDTabletTransport, didUpdateBattery status: BatteryStatus) {
+        print("[BATTERY] \(status.displayText) (\(status.source.rawValue))")
+        fflush(stdout)
+    }
 }
 
 let args = CommandLine.arguments.dropFirst()

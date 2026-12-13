@@ -59,6 +59,7 @@ final class DriverViewModel {
 
     private var telemetryTimer: Timer?
     private var slowPollTimer: Timer?
+    private var slowPollTickCount: Int = 0
     private var pendingSaveTask: Task<Void, Never>?
     private var workspaceObservers: [NSObjectProtocol] = []
     private var screenObserver: NSObjectProtocol?
@@ -472,7 +473,14 @@ final class DriverViewModel {
         displays = DisplayManager.currentDisplays()
         engine.updateDisplays(displays)
         engine.updateDoubleClickInterval(NSEvent.doubleClickInterval)
+        if telemetry.connectedDevice?.spec.hasBattery == true {
+            engine.refreshBattery()
+        }
         refreshLaunchAtLoginState()
+    }
+
+    func refreshBattery() {
+        engine.refreshBattery()
     }
 
     func requestAccessibility() {
@@ -623,6 +631,9 @@ final class DriverViewModel {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(800))
                 self?.engine.reinitializeDevice()
+                if self?.telemetry.connectedDevice?.spec.hasBattery == true {
+                    self?.engine.refreshBattery()
+                }
             }
         }
         workspaceObservers.append(wakeObs)
@@ -645,6 +656,7 @@ final class DriverViewModel {
         slowPollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.slowPollTickCount += 1
                 if self.isSettingsWindowVisible || !self.permissions.accessibilityGranted {
                     self.permissions = PermissionManager.currentStatus()
                     if self.permissions.inputMonitoringGranted {
@@ -653,6 +665,10 @@ final class DriverViewModel {
                 }
                 if self.isSettingsWindowVisible {
                     self.conflicts = ConflictDetector.detectRunningConflicts()
+                }
+                if self.slowPollTickCount % 10 == 0,
+                   self.telemetry.connectedDevice?.spec.hasBattery == true {
+                    self.engine.refreshBattery()
                 }
             }
         }
