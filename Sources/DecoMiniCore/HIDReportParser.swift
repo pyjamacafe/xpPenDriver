@@ -138,6 +138,89 @@ public struct RawPacketLogEntry: Sendable, Identifiable, Equatable {
     public var hexString: String {
         bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
     }
+
+    /// `true` when this packet represents a plain pen hover report with no tip/button/eraser flags.
+    public var isHoverPacket: Bool {
+        summary.hasSuffix("[HOVER]")
+    }
+
+    public var formattedLine: String {
+        String(format: "#%llu [%.3f] %@ | %@", id, timestamp, hexString, summary)
+    }
+}
+
+/// Metadata snapshot written at the top of saved HID diagnostic log files.
+public struct DiagnosticLogMetadata: Sendable, Equatable {
+    public var generatedAt: Date
+    public var appVersion: String
+    public var buildNumber: String
+    public var osVersion: String
+    public var deviceSummary: String
+    public var batterySummary: String?
+    public var accessibilityGranted: Bool
+    public var inputMonitoringGranted: Bool
+    public var profileSummary: String
+
+    public init(
+        generatedAt: Date = Date(),
+        appVersion: String,
+        buildNumber: String,
+        osVersion: String,
+        deviceSummary: String,
+        batterySummary: String? = nil,
+        accessibilityGranted: Bool,
+        inputMonitoringGranted: Bool,
+        profileSummary: String
+    ) {
+        self.generatedAt = generatedAt
+        self.appVersion = appVersion
+        self.buildNumber = buildNumber
+        self.osVersion = osVersion
+        self.deviceSummary = deviceSummary
+        self.batterySummary = batterySummary
+        self.accessibilityGranted = accessibilityGranted
+        self.inputMonitoringGranted = inputMonitoringGranted
+        self.profileSummary = profileSummary
+    }
+}
+
+/// Formats buffered raw HID packet entries into plain text for clipboard copying or `.log` export.
+public enum DiagnosticLogFormatter {
+    public static func filter(_ entries: [RawPacketLogEntry], hideHover: Bool) -> [RawPacketLogEntry] {
+        hideHover ? entries.filter { !$0.isHoverPacket } : entries
+    }
+
+    public static func format(
+        entries: [RawPacketLogEntry],
+        hideHover: Bool = false,
+        metadata: DiagnosticLogMetadata? = nil
+    ) -> String {
+        let filtered = filter(entries, hideHover: hideHover)
+        var lines: [String] = []
+        lines.reserveCapacity(filtered.count + 14)
+
+        if let meta = metadata {
+            let iso = ISO8601DateFormatter()
+            iso.formatOptions = [.withInternetDateTime]
+            lines.append("DecoMiniDriver HID Diagnostic Log")
+            lines.append("Generated: \(iso.string(from: meta.generatedAt))")
+            lines.append("App Version: \(meta.appVersion) (build \(meta.buildNumber))")
+            lines.append("macOS: \(meta.osVersion)")
+            lines.append("Device: \(meta.deviceSummary)")
+            if let battery = meta.batterySummary {
+                lines.append("Battery: \(battery)")
+            }
+            lines.append("Permissions: Accessibility=\(meta.accessibilityGranted ? "granted" : "missing"), InputMonitoring=\(meta.inputMonitoringGranted ? "granted" : "missing")")
+            lines.append("Active Profile: \(meta.profileSummary)")
+            lines.append("Packets: \(filtered.count) exported (\(entries.count) buffered, hideHover=\(hideHover ? "true" : "false"))")
+            lines.append(String(repeating: "-", count: 72))
+        }
+
+        for entry in filtered {
+            lines.append(entry.formattedLine)
+        }
+        return lines.joined(separator: "\n") + (lines.isEmpty ? "" : "\n")
+    }
 }
 
 /// Stateless parser for XP-Pen Deco mini7 / mini7 V2 vendor HID reports (Usage Page 0xFF0A, Report ID 0x02).
@@ -337,12 +420,12 @@ public enum HIDReportParser {
         case 0x07:
             let status = report[1]
             let tipSwitch = (status & 0x01) != 0     // Usage 0x42 Tip Switch
-            let button1 = (status & 0x02) != 0       // Usage 0x44 Barrel Switch (lower)
-            let eraserBit = (status & 0x04) != 0     // Usage 0x45 Eraser (upper barrel / eraser)
+            let barrelBit = (status & 0x02) != 0     // Usage 0x44 Barrel Switch
+            let eraserBit = (status & 0x04) != 0     // Usage 0x45 Eraser
             let invertBit = (status & 0x08) != 0     // Usage 0x3C Invert
             let inRange = (status & 0x20) != 0       // Usage 0x32 In Range
 
-            if !inRange && !tipSwitch && !button1 && !eraserBit && !invertBit {
+            if status == 0xC0 || status == 0x80 || (!inRange && !tipSwitch && !barrelBit && !eraserBit && !invertBit) {
                 return .outOfRange
             }
 
@@ -352,8 +435,22 @@ public enum HIDReportParser {
             let tiltX: Int8 = report.count >= 10 ? Int8(bitPattern: report[8]) : 0
             let tiltY: Int8 = report.count >= 10 ? Int8(bitPattern: report[9]) : 0
 
-            // X3 Elite stylus has 2 barrel buttons and no tail eraser; treat Usage 0x45/0x3C as B2 so Pen Button 2 bindings work cleanly.
-            let button2 = eraserBit || invertBit
+            // Empirically verified on XP-Pen Deco MW BLE (Report ID 0x07):
+            // - Physical B1 (lower barrel) sets eraser/invert (0x04/0x08) without bit 1 (0x02).
+            // - Physical B2 (upper barrel) sets BOTH bit 1 (0x02) and eraser/invert (0x04/0x08).
+            let secondaryBits = eraserBit || invertBit
+            let button1: Bool
+            let button2: Bool
+            if barrelBit && secondaryBits {
+                button1 = false
+                button2 = true
+            } else if secondaryBits || barrelBit {
+                button1 = true
+                button2 = false
+            } else {
+                button1 = false
+                button2 = false
+            }
             let effectiveInRange = inRange || tipSwitch || rawPressure > 0
 
             return .pen(
@@ -405,10 +502,33 @@ public enum HIDReportParser {
         case 0x06:
             let modMask = report[1]
             let keySlice = Array(report[2..<min(report.count, 8)]).filter { $0 != 0 }
+            if let auxMask = Self.decoMWBluetoothExpressKeyMask(modifierMask: modMask, usageCodes: keySlice) {
+                return .aux(AuxReport(buttonMask: auxMask, statusByte: 0x06))
+            }
             return .hidKeyboard(HIDKeyboardReport(modifierMask: modMask, usageCodes: keySlice, reportID: 0x06))
 
         default:
             return .ignored(reason: String(format: "Unexpected BLE report ID 0x%02X", reportID))
+        }
+    }
+
+    /// Maps empirically captured XP-Pen Deco MW BLE Report ID `0x06` keyboard signatures to Express Key bitmasks (K1–K8).
+    /// Returns `0` for the all-zero release report, `1 << index` for K1–K8, or `nil` for unknown/custom keyboard reports.
+    public static func decoMWBluetoothExpressKeyMask(modifierMask: UInt8, usageCodes: [UInt8]) -> UInt32? {
+        if modifierMask == 0x00 && usageCodes.isEmpty {
+            return 0
+        }
+        switch (modifierMask, usageCodes) {
+        case (0x00, [0x05]): return 1 << 0 // K1: B
+        case (0x00, [0x08]): return 1 << 1 // K2: E
+        case (0x04, []):     return 1 << 2 // K3: Left Alt / Option
+        case (0x00, [0x2C]): return 1 << 3 // K4: Space
+        case (0x01, [0x16]): return 1 << 4 // K5: Ctrl + S
+        case (0x01, [0x1D]): return 1 << 5 // K6: Ctrl + Z
+        case (0x01, [0x57]): return 1 << 6 // K7: Ctrl + Keypad +
+        case (0x01, [0x56]): return 1 << 7 // K8: Ctrl + Keypad -
+        default:
+            return nil
         }
     }
 
@@ -524,6 +644,8 @@ public enum HIDReportParser {
         case 0x50: return VirtualKeyCode.leftArrow
         case 0x51: return VirtualKeyCode.downArrow
         case 0x52: return VirtualKeyCode.upArrow
+        case 0x56: return VirtualKeyCode.minus // Keypad -
+        case 0x57: return VirtualKeyCode.equal // Keypad +
         default: return nil
         }
     }

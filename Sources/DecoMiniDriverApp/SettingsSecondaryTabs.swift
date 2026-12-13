@@ -490,10 +490,12 @@ struct ProfilesTabView: View {
 
 struct DiagnosticsTabView: View {
     @Bindable var viewModel: DriverViewModel
+    @State private var hideHoverPackets = false
 
     var body: some View {
         let t = viewModel.telemetry
         let spec = viewModel.currentSpec
+        let displayedPackets = DiagnosticLogFormatter.filter(viewModel.packetLog, hideHover: hideHoverPackets)
 
         VStack(alignment: .leading, spacing: 16) {
             SettingsPageHeader(
@@ -589,7 +591,9 @@ struct DiagnosticsTabView: View {
                 subtitle: viewModel.currentSpec.packetLogSubtitle,
                 systemImage: "terminal"
             ) {
-                Text("\(viewModel.packetLog.count) buffered")
+                Text(hideHoverPackets
+                     ? "\(displayedPackets.count) shown • \(viewModel.packetLog.count) buffered"
+                     : "\(viewModel.packetLog.count) buffered")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             } content: {
@@ -604,11 +608,26 @@ struct DiagnosticsTabView: View {
                     .tint(viewModel.packetCaptureEnabled ? .red : .accentColor)
                     .controlSize(.small)
 
-                    Button("Copy Log") {
-                        viewModel.copyPacketLogToClipboard()
+                    Toggle(isOn: $hideHoverPackets) {
+                        Label("Hide Hover", systemImage: hideHoverPackets ? "eye.slash.fill" : "eye.slash")
+                    }
+                    .toggleStyle(.button)
+                    .controlSize(.small)
+                    .help("Hide plain pen hover packets so button presses and Express Keys stand out")
+
+                    Button {
+                        viewModel.savePacketLogToFile(hideHover: hideHoverPackets)
+                    } label: {
+                        Label("Save Log…", systemImage: "square.and.arrow.down")
                     }
                     .controlSize(.small)
-                    .disabled(viewModel.packetLog.isEmpty)
+                    .disabled(displayedPackets.isEmpty)
+
+                    Button("Copy Log") {
+                        viewModel.copyPacketLogToClipboard(hideHover: hideHoverPackets)
+                    }
+                    .controlSize(.small)
+                    .disabled(displayedPackets.isEmpty)
 
                     Button("Clear") {
                         viewModel.clearPacketLog()
@@ -628,8 +647,13 @@ struct DiagnosticsTabView: View {
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(.tertiary)
                                 .padding(12)
+                        } else if displayedPackets.isEmpty {
+                            Text("All \(viewModel.packetLog.count) buffered packets are hover packets. Press a pen button or Express Key, or turn off \"Hide Hover\".")
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .padding(12)
                         } else {
-                            ForEach(viewModel.packetLog.reversed()) { entry in
+                            ForEach(displayedPackets.reversed()) { entry in
                                 HStack(spacing: 10) {
                                     Text(String(format: "#%-6llu", entry.id))
                                         .foregroundStyle(.tertiary)

@@ -449,13 +449,82 @@ final class DriverViewModel {
         packetLog.removeAll()
     }
 
-    func copyPacketLogToClipboard() {
-        let text = packetLog.map { entry in
-            String(format: "#%llu [%.3f] %@ | %@", entry.id, entry.timestamp, entry.hexString, entry.summary)
-        }.joined(separator: "\n")
+    func copyPacketLogToClipboard(hideHover: Bool = false) {
+        let filtered = DiagnosticLogFormatter.filter(packetLog, hideHover: hideHover)
+        let text = filtered.map(\.formattedLine).joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        showBanner("Copied \(packetLog.count) packets to clipboard.", isError: false)
+        let suffix = hideHover ? " (hover hidden)" : ""
+        showBanner("Copied \(filtered.count) packets to clipboard\(suffix).", isError: false)
+    }
+
+    func savePacketLogToFile(hideHover: Bool = false) {
+        let snapshot = packetLog
+        let filtered = DiagnosticLogFormatter.filter(snapshot, hideHover: hideHover)
+        guard !filtered.isEmpty else {
+            showBanner("No packets to save.", isError: true)
+            return
+        }
+
+        let now = Date()
+        let stampFormatter = DateFormatter()
+        stampFormatter.locale = Locale(identifier: "en_US_POSIX")
+        stampFormatter.dateFormat = "yyyyMMdd-HHmmss"
+
+        let panel = NSSavePanel()
+        panel.title = "Save DecoMiniDriver HID Packet Log"
+        panel.allowedContentTypes = [.log, .plainText]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "DecoMiniDriver-HID-Log-\(stampFormatter.string(from: now)).log"
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let metadata = makeDiagnosticLogMetadata(generatedAt: now)
+        let contents = DiagnosticLogFormatter.format(entries: snapshot, hideHover: hideHover, metadata: metadata)
+        do {
+            try contents.write(to: url, atomically: true, encoding: .utf8)
+            let suffix = hideHover ? " (hover hidden)" : ""
+            showBanner("Saved \(filtered.count) packets to \(url.lastPathComponent)\(suffix).", isError: false)
+        } catch {
+            showBanner("Failed to save log: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    private func makeDiagnosticLogMetadata(generatedAt: Date) -> DiagnosticLogMetadata {
+        let info = Bundle.main.infoDictionary
+        let appVersion = (info?["CFBundleShortVersionString"] as? String) ?? UpdateReleaseHelper.fallbackVersion
+        let buildNumber = (info?["CFBundleVersion"] as? String) ?? "1"
+        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+
+        let deviceSummary: String
+        if let dev = telemetry.connectedDevice {
+            let vidHex = String(format: "0x%04X", dev.spec.vendorID)
+            let pidHex = String(format: "0x%04X", dev.spec.productID)
+            deviceSummary = "\(dev.spec.name) (\(vidHex):\(pidHex), \(dev.transportString), \(dev.spec.usageSummary), seized=\(dev.seized ? "yes" : "no"))"
+        } else {
+            deviceSummary = "Not connected"
+        }
+
+        let batterySummary = telemetry.battery.map { "\($0.displayText) (\($0.source.rawValue))" }
+
+        let active = activeRuntimeProfile
+        let keys = TabletProfile.normalizedExpressKeys(active.expressKeys)
+            .enumerated()
+            .map { "K\($0.offset + 1)=\($0.element.summary)" }
+            .joined(separator: ", ")
+        let profileSummary = "\(active.name) [ExpressKeys=\(active.expressKeysEnabled ? "on" : "off"), B1=\(active.pen.button1Action.summary), B2=\(active.pen.button2Action.summary), \(keys)]"
+
+        return DiagnosticLogMetadata(
+            generatedAt: generatedAt,
+            appVersion: appVersion,
+            buildNumber: buildNumber,
+            osVersion: osVersion,
+            deviceSummary: deviceSummary,
+            batterySummary: batterySummary,
+            accessibilityGranted: permissions.accessibilityGranted,
+            inputMonitoringGranted: permissions.inputMonitoringGranted,
+            profileSummary: profileSummary
+        )
     }
 
     func copyToClipboard(_ text: String, label: String) {

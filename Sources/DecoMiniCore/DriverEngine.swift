@@ -103,7 +103,7 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
     private var lastPacketWasInjecting = false
     private var lastActiveProfileID: UUID
 
-    private let maxPacketLogEntries = 120
+    private let maxPacketLogEntries = 2000
     private let onCommandLock = OSAllocatedUnfairLock<(@Sendable (DriverCommand) -> Void)?>(initialState: nil)
     private let onDeviceChangeLock = OSAllocatedUnfairLock<(@Sendable (ConnectedDeviceInfo?) -> Void)?>(initialState: nil)
 
@@ -603,6 +603,12 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
         }
 
         prevExpressMask = newMask
+        if newMask == 0 && prevHIDKeyboard != nil {
+            prevHIDKeyboard = nil
+            if shouldInject {
+                injector.endAction(for: .hidKeyboard)
+            }
+        }
 
         outputsLock.withLock { state in
             state.telemetry.expressKeyMask = newMask

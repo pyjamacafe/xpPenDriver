@@ -650,61 +650,108 @@ final class DecoMWProtocolTests: XCTestCase {
     }
 
     func testDecoMWBluetoothReport07PenAndOutOfRange() {
-        // 10-byte BLE HOGP Report ID 0x07: InRange (0x20) | B1 (0x02) | Tip (0x01) = 0x23
-        let raw: [UInt8] = [
-            0x07, 0x23,
+        // Real captured BLE HOGP Report ID 0x07 hover packet (status 0xA0).
+        let hoverRaw: [UInt8] = [
+            0x07, 0xA0,
             0x50, 0x57, // X = 22352 (0x5750)
             0x92, 0x36, // Y = 13970 (0x3692)
-            0xFF, 0x1F, // Pressure = 8191 (0x1FFF)
+            0x00, 0x00,
             0xE2, 0x2D  // Tilt (-30, +45)
         ]
-
-        guard case .pen(let pen) = HIDReportParser.parse(raw, spec: .decoMWBluetooth) else {
-            return XCTFail("Expected pen packet for Deco MW BLE Report 0x07")
+        guard case .pen(let hover) = HIDReportParser.parse(hoverRaw, spec: .decoMWBluetooth) else {
+            return XCTFail("Expected hover pen packet for Deco MW BLE Report 0x07")
         }
-        XCTAssertEqual(pen.rawX, 22352)
-        XCTAssertEqual(pen.rawY, 13970)
-        XCTAssertEqual(pen.rawPressure, 8191)
-        XCTAssertEqual(pen.tiltX, -30)
-        XCTAssertEqual(pen.tiltY, 45)
-        XCTAssertTrue(pen.tipSwitch)
-        XCTAssertTrue(pen.button1)
-        XCTAssertFalse(pen.button2)
-        XCTAssertTrue(pen.inRange)
+        XCTAssertEqual(hover.rawX, 22352)
+        XCTAssertEqual(hover.rawY, 13970)
+        XCTAssertEqual(hover.rawPressure, 0)
+        XCTAssertEqual(hover.tiltX, -30)
+        XCTAssertEqual(hover.tiltY, 45)
+        XCTAssertFalse(hover.tipSwitch)
+        XCTAssertFalse(hover.button1)
+        XCTAssertFalse(hover.button2)
+        XCTAssertTrue(hover.inRange)
 
-        // Upper barrel button via Eraser bit (0x04) while InRange (0x20).
-        let b2Raw: [UInt8] = [0x07, 0x24, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00]
-        guard case .pen(let b2Pen) = HIDReportParser.parse(b2Raw, spec: .decoMWBluetooth) else {
-            return XCTFail("Expected pen packet for B2")
+        // Physical lower barrel button (B1) sets secondary bits (0x04/0x08) without bit 1 (0x02).
+        for status: UInt8 in [0xA4, 0xA8, 0xAC, 0x24] {
+            let b1Raw: [UInt8] = [0x07, status, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00]
+            guard case .pen(let b1Pen) = HIDReportParser.parse(b1Raw, spec: .decoMWBluetooth) else {
+                return XCTFail("Expected pen packet for B1 status 0x\(String(status, radix: 16))")
+            }
+            XCTAssertTrue(b1Pen.button1, "Expected B1 for status 0x\(String(status, radix: 16))")
+            XCTAssertFalse(b1Pen.button2, "Expected !B2 for status 0x\(String(status, radix: 16))")
         }
-        XCTAssertTrue(b2Pen.button2)
 
-        // Out-of-range (InRange bit cleared, no switches pressed).
-        let oorRaw: [UInt8] = [0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-        XCTAssertEqual(HIDReportParser.parse(oorRaw, spec: .decoMWBluetooth), .outOfRange)
+        // Physical upper barrel button (B2) sets bit 1 (0x02) together with secondary bits (0x04/0x08).
+        for status: UInt8 in [0xA6, 0xAA, 0xAE, 0x26] {
+            let b2Raw: [UInt8] = [0x07, status, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00]
+            guard case .pen(let b2Pen) = HIDReportParser.parse(b2Raw, spec: .decoMWBluetooth) else {
+                return XCTFail("Expected pen packet for B2 status 0x\(String(status, radix: 16))")
+            }
+            XCTAssertFalse(b2Pen.button1, "Expected !B1 for status 0x\(String(status, radix: 16))")
+            XCTAssertTrue(b2Pen.button2, "Expected B2 for status 0x\(String(status, radix: 16))")
+        }
+
+        // Tip + B2 + max pressure (0xA7 = 0xA0 | 0x01 | 0x02 | 0x04).
+        let tipB2Raw: [UInt8] = [0x07, 0xA7, 0x50, 0x57, 0x92, 0x36, 0xFF, 0x1F, 0x00, 0x00]
+        guard case .pen(let tipB2) = HIDReportParser.parse(tipB2Raw, spec: .decoMWBluetooth) else {
+            return XCTFail("Expected pen packet for Tip + B2")
+        }
+        XCTAssertTrue(tipB2.tipSwitch)
+        XCTAssertFalse(tipB2.button1)
+        XCTAssertTrue(tipB2.button2)
+        XCTAssertEqual(tipB2.rawPressure, 8191)
+
+        // Out-of-range packets: captured 0xC0 as well as 0x00.
+        let oorCaptured: [UInt8] = [0x07, 0xC0, 0x3D, 0x2C, 0xEB, 0x22, 0x00, 0x00, 0x00, 0x00]
+        XCTAssertEqual(HIDReportParser.parse(oorCaptured, spec: .decoMWBluetooth), .outOfRange)
+        let oorZero: [UInt8] = [0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        XCTAssertEqual(HIDReportParser.parse(oorZero, spec: .decoMWBluetooth), .outOfRange)
 
         // Stripped 9-byte payload normalization for Report ID 0x07.
-        let stripped = Array(raw.dropFirst())
+        let stripped = Array(tipB2Raw.dropFirst())
         let normalized = stripped.withUnsafeBufferPointer {
             HIDReportParser.normalizeReport(reportID: 0x07, bytes: $0, expectedLength: 10, protocolKind: .standardHIDDigitizer)
         }
-        XCTAssertEqual(normalized, raw)
+        XCTAssertEqual(normalized, tipB2Raw)
     }
 
-    func testDecoMWBluetoothReport06KeyboardAndReport09Fallback() {
-        // Report ID 0x06: LGUI (0x08) | LShift (0x02) = 0x0A, usage 0x1D ('Z').
+    func testDecoMWBluetoothReport06ExpressKeysAndReport09Fallback() {
+        // Empirically captured Deco MW BLE Express Keys K1..K8 (Report ID 0x06).
+        let capturedExpressKeys: [(keyIndex: Int, report: [UInt8])] = [
+            (0, [0x06, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00]), // K1: B
+            (1, [0x06, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]), // K2: E
+            (2, [0x06, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]), // K3: Left Alt / Option
+            (3, [0x06, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x00]), // K4: Space
+            (4, [0x06, 0x01, 0x16, 0x00, 0x00, 0x00, 0x00, 0x00]), // K5: Ctrl+S
+            (5, [0x06, 0x01, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x00]), // K6: Ctrl+Z
+            (6, [0x06, 0x01, 0x57, 0x00, 0x00, 0x00, 0x00, 0x00]), // K7: Ctrl+Keypad+
+            (7, [0x06, 0x01, 0x56, 0x00, 0x00, 0x00, 0x00, 0x00]), // K8: Ctrl+Keypad-
+        ]
+
+        for entry in capturedExpressKeys {
+            guard case .aux(let aux) = HIDReportParser.parse(entry.report, spec: .decoMWBluetooth) else {
+                return XCTFail("Expected .aux packet for BLE Express Key K\(entry.keyIndex + 1)")
+            }
+            XCTAssertEqual(aux.buttonMask, UInt32(1) << entry.keyIndex)
+            XCTAssertEqual(aux.pressedIndices(), [entry.keyIndex])
+            XCTAssertEqual(HIDReportParser.describe(.aux(aux)), "AUX K\(entry.keyIndex + 1)")
+        }
+
+        // All-zero release report decodes to .aux(buttonMask: 0).
+        let releaseRaw: [UInt8] = [0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        guard case .aux(let relAux) = HIDReportParser.parse(releaseRaw, spec: .decoMWBluetooth) else {
+            return XCTFail("Expected .aux release for zeroed Report ID 0x06")
+        }
+        XCTAssertEqual(relAux.buttonMask, 0)
+        XCTAssertEqual(HIDReportParser.describe(.aux(relAux)), "AUX release")
+
+        // Unmapped Report ID 0x06 combo (⇧⌘Z) still falls back to .hidKeyboard.
         let kbRaw: [UInt8] = [0x06, 0x0A, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x00]
         guard case .hidKeyboard(let kb) = HIDReportParser.parse(kbRaw, spec: .decoMWBluetooth) else {
-            return XCTFail("Expected hidKeyboard packet for BLE Report 0x06")
+            return XCTFail("Expected hidKeyboard fallback for unmapped BLE Report 0x06")
         }
         XCTAssertFalse(kb.isEmpty)
         XCTAssertEqual(kb.toKeyShortcut(), KeyShortcut(keyCode: VirtualKeyCode.z, modifiers: [.shift, .command]))
-
-        let kbRelease: [UInt8] = [0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
-        guard case .hidKeyboard(let rel) = HIDReportParser.parse(kbRelease, spec: .decoMWBluetooth) else {
-            return XCTFail("Expected empty hidKeyboard packet on release")
-        }
-        XCTAssertTrue(rel.isEmpty)
 
         // Stripped 7-byte payload normalization for Report ID 0x06.
         let strippedKB = Array(kbRaw.dropFirst())
@@ -722,6 +769,41 @@ final class DecoMWProtocolTests: XCTestCase {
         XCTAssertEqual(ptr.rawY, 13970)
         XCTAssertEqual(ptr.rawPressure, 8191)
         XCTAssertTrue(ptr.tipSwitch)
+    }
+
+    func testDiagnosticLogFormatterFiltersHoverAndWritesMetadata() {
+        let entries = [
+            RawPacketLogEntry(id: 1, timestamp: 10.100, reportID: 0x07, bytes: [0x07, 0xA0, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00], summary: "PEN x=1 y=1 p=0 tilt=(0,0) [HOVER]"),
+            RawPacketLogEntry(id: 2, timestamp: 10.200, reportID: 0x07, bytes: [0x07, 0xA4, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00], summary: "PEN x=1 y=1 p=0 tilt=(0,0) [B1]"),
+            RawPacketLogEntry(id: 3, timestamp: 10.300, reportID: 0x06, bytes: [0x06, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00], summary: "AUX K1")
+        ]
+
+        XCTAssertTrue(entries[0].isHoverPacket)
+        XCTAssertFalse(entries[1].isHoverPacket)
+        XCTAssertFalse(entries[2].isHoverPacket)
+
+        let filtered = DiagnosticLogFormatter.filter(entries, hideHover: true)
+        XCTAssertEqual(filtered.map(\.id), [2, 3])
+
+        let meta = DiagnosticLogMetadata(
+            generatedAt: Date(timeIntervalSince1970: 1_700_000_000),
+            appVersion: "1.3.1",
+            buildNumber: "6",
+            osVersion: "macOS 15.0",
+            deviceSummary: "XP-Pen Deco MW (Bluetooth)",
+            batterySummary: "85% (Bluetooth GATT)",
+            accessibilityGranted: true,
+            inputMonitoringGranted: true,
+            profileSummary: "Default [K1=F8]"
+        )
+        let logText = DiagnosticLogFormatter.format(entries: entries, hideHover: true, metadata: meta)
+        XCTAssertTrue(logText.contains("DecoMiniDriver HID Diagnostic Log"))
+        XCTAssertTrue(logText.contains("App Version: 1.3.1 (build 6)"))
+        XCTAssertTrue(logText.contains("Battery: 85% (Bluetooth GATT)"))
+        XCTAssertTrue(logText.contains("Packets: 2 exported (3 buffered, hideHover=true)"))
+        XCTAssertFalse(logText.contains("[HOVER]"))
+        XCTAssertTrue(logText.contains("#2 [10.200] 07 A4 01 00 01 00 00 00 00 00 | PEN x=1 y=1 p=0 tilt=(0,0) [B1]"))
+        XCTAssertTrue(logText.contains("#3 [10.300] 06 00 05 00 00 00 00 00 | AUX K1"))
     }
 
     func testVendorBatteryReportAndBluetoothGATTBatteryParsing() {
