@@ -5,6 +5,7 @@ import CoreGraphics
 public enum BindingSlot: Hashable, Sendable {
     case penButton(Int)
     case expressKey(Int)
+    case hidKeyboard
 }
 
 /// Optional tablet metadata attached to synthesized pointer `CGEvent`s.

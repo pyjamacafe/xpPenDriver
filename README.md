@@ -1,10 +1,14 @@
 # DecoMiniDriver
 
-A lightweight, zero-dependency native macOS userspace driver written from scratch in Swift for the wired **XP-Pen Deco mini7 V2** (`0x28BD:0x0948`, 16,384 pressure levels) and original **XP-Pen Deco mini7** (`0x28BD:0x0928`, 8,192 pressure levels).
+A lightweight, zero-dependency native macOS userspace driver written from scratch in Swift for XP-Pen Deco tablets:
+
+- **XP-Pen Deco mini7 V2** (`0x28BD:0x0948`, USB, 16,384 pressure levels)
+- **XP-Pen Deco mini7** (`0x28BD:0x0928`, USB, 8,192 pressure levels)
+- **XP-Pen Deco MW** (`0x28BD:0x0936`, **Bluetooth LE** and **USB**, 8,192 pressure levels)
 
 ## Features
 
-- **Native IOKit HID transport** (`IOHIDManager` / `IOHIDDevice`) running on a dedicated high-priority `CFRunLoop` thread with automatic USB hotplug and sleep/wake re-initialization (`02 B0 04`).
+- **Native IOKit HID transport** (`IOHIDManager` / `IOHIDDevice`) running on a dedicated high-priority `CFRunLoop` thread with automatic USB & Bluetooth LE hotplug, automatic exclusive seize on BLE HOGP (preventing duplicate macOS cursor events), and sleep/wake re-initialization (`02 B0 04`) for USB vendor interfaces.
 - **Full CoreGraphics (`CGEvent`) tablet event injection**: absolute & relative cursor tracking, double-click detection, proximity enter/leave, pen pressure (`0.0–1.0`), ±60° tilt X/Y, hardware & virtual eraser switching, modifier preservation, and reference-counted shortcut release (prevents stuck keys on unplug/pause/quit).
 - **Menu bar popover UI** (optionally hideable for headless background use) with quick enable/pause toggle, **Monitor-Only (Dry Run)** mode, profile selector, active display picker, conflict banner, update banner, and live pressure/key indicator.
 - **Built-in GitHub Releases auto-updater** with streaming incremental SHA-256 verification against `SHA256SUMS.txt`, atomic `ditto`-based bundle replacement, Gatekeeper quarantine cleanup, and targeted post-update macOS TCC permission resets.
@@ -72,7 +76,7 @@ To keep macOS permissions stable across launches, copy `dist/DecoMiniDriver.app`
 
 Grant both permissions to `DecoMiniDriver.app` in **System Settings → Privacy & Security** (buttons are built into the Overview tab):
 
-1. **Input Monitoring** — allows reading raw USB HID reports from the tablet.
+1. **Input Monitoring** — allows reading raw USB and Bluetooth HID reports from the tablet.
 2. **Accessibility** — allows posting CoreGraphics pointer, pressure/tilt, and keyboard events.
 
 ## Switching from the Official XP-Pen Driver
@@ -97,13 +101,16 @@ swift run deco-probe --no-init --seconds 5
 
 ## Hardware Protocol Summary
 
-Both Deco mini7 models expose a vendor-defined HID interface on Usage Page `0xFF0A`, Usage `0x01` (Report ID `0x02`):
+Wired Deco models expose a vendor-defined HID interface on Usage Page `0xFF0A`, Usage `0x01` (Report ID `0x02`). Over Bluetooth Low Energy, the Deco MW exposes a standard HID-over-GATT (HOGP) device (`UsagePage 0x0001 / Usage 0x02`) with Report IDs `0x07` (10-byte pen digitizer), `0x06` (8-byte keyboard), and `0x09` (8-byte pointer fallback).
 
-| Model | VID:PID | Physical Area | Logical Max (5080 LPI) | Max Pressure | Input / Output |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| Deco mini7 V2 | `0x28BD:0x0948` | `177.975 × 111.095 mm` | `35595 × 22219` | `16383` (14-bit) | 12 B / 20 B |
-| Deco mini7 | `0x28BD:0x0928` | `177.8 × 111.095 mm` | `35560 × 22219` | `8191` (13-bit) | 12 B / 10–32 B |
+| Model | Transport | VID:PID | Physical Area | Logical Max | Max Pressure | Input / Output |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| Deco mini7 V2 | USB | `0x28BD:0x0948` | `177.975 × 111.095 mm` | `35595 × 22219` | `16383` (14-bit) | 12 B / 20 B |
+| Deco mini7 | USB | `0x28BD:0x0928` | `177.8 × 111.095 mm` | `35560 × 22219` | `8191` (13-bit) | 12 B / 10–32 B |
+| Deco MW | USB | `0x28BD:0x0936` | `203.2 × 127.0 mm` | `40640 × 25400` | `8191` (13-bit, `0x1FFF` mask) | 14 B / 33 B |
+| Deco MW | Bluetooth LE | `0x28BD:0x0936` | `203.2 × 127.0 mm` | `22352 × 13970` | `8191` (13-bit) | 10 B / 1 B (HOGP) |
 
-- **Vendor Init Output Report:** `02 B0 04` (zero-padded to `MaxOutputReportSize`).
-- **12-byte Pen Input Report:** `[0x02, status, xLo, xHi, yLo, yHi, pLo, pHi, tiltX(i8), tiltY(i8), xOverflow, yOverflow]`
-- **Status byte (`byte[1]`):** `0xC0`/`0x80` out of range · `0xB0–0xBF` init/command echo (Deco mini7 V2 responds with `02 B1 04 ...`) · `0xF2`/`0xF8` idle · `0xF0`/`0xF1` aux express keys (`byte[2]` bits 0–7 = K1–K8) · `0xA0–0xAF` pen flags (bit 0 tip, bit 1 B1, bit 2 B2, bit 3 eraser, bit 5 in range).
+- **USB Vendor Init Output Report:** `02 B0 04` (zero-padded to `MaxOutputReportSize`).
+- **USB Pen Input Report (`0x02`):** `[0x02, status, xLo, xHi, yLo, yHi, pLo, pHi, tiltX(i8), tiltY(i8), xOverflow, yOverflow]`
+- **USB Status byte (`byte[1]`):** `0xC0`/`0x80` out of range · `0xB0–0xBF` init/command echo · `0xF2`/`0xF8` idle · `0xF0`/`0xF1` aux express keys (`byte[2]` bits 0–7 = K1–K8) · `0xA0–0xAF` pen flags (bit 0 tip, bit 1 B1, bit 2 B2, bit 3 eraser, bit 5 in range).
+- **BLE Pen Input Report (`0x07`):** `[0x07, flags, xLo, xHi, yLo, yHi, pLo, pHi, tiltX(i8), tiltY(i8)]` where `flags` bits are tip (`0x01`), barrel (`0x02`), eraser (`0x04`), invert (`0x08`), and in-range (`0x20`).

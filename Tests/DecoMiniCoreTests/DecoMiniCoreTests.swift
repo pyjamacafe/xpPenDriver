@@ -591,3 +591,136 @@ final class SyntheticModifierTrackerTests: XCTestCase {
         )
     }
 }
+
+final class DecoMWProtocolTests: XCTestCase {
+    func testDeviceSpecMatchesDecoMWUSBAndBluetoothByTransport() {
+        let usbSpec = DeviceSpec.match(
+            vendorID: 0x28BD,
+            productID: 0x0936,
+            usagePage: 0xFF0A,
+            usage: 0x01,
+            transportString: "USB"
+        )
+        XCTAssertEqual(usbSpec, .decoMW)
+
+        let bleSpec = DeviceSpec.match(
+            vendorID: 0x28BD,
+            productID: 0x0936,
+            usagePage: 0x0001,
+            usage: 0x02,
+            transportString: "Bluetooth Low Energy"
+        )
+        XCTAssertEqual(bleSpec, .decoMWBluetooth)
+
+        // USB mouse collection (Page 0x01 / Usage 0x02, Transport="USB") must NOT match the BLE spec.
+        let usbMouseMismatch = DeviceSpec.match(
+            vendorID: 0x28BD,
+            productID: 0x0936,
+            usagePage: 0x0001,
+            usage: 0x02,
+            transportString: "USB"
+        )
+        XCTAssertNil(usbMouseMismatch)
+
+        // USB vendor mode should take precedence over Bluetooth HOGP when both are present.
+        XCTAssertGreaterThan(DeviceSpec.decoMW.connectionPriority, DeviceSpec.decoMWBluetooth.connectionPriority)
+    }
+
+    func testDecoMWUSBMasksPressureOffsetBits() {
+        // 14-byte Deco MW USB report with pressure offset bit 13 set (0x2000 | 4096 = 0x3000).
+        let raw: [UInt8] = [
+            0x02, 0xA1,
+            0xC0, 0x9E, // X = 40640 (0x9EC0)
+            0x38, 0x63, // Y = 25400 (0x6338)
+            0x00, 0x30, // Raw word 0x3000 -> masked & 0x1FFF = 0x1000 (4096)
+            0xE2, 0x1E, // Tilt (-30, +30)
+            0x00, 0x00, // Overflow bytes
+            0x00, 0x00
+        ]
+
+        guard case .pen(let pen) = HIDReportParser.parse(raw, spec: .decoMW) else {
+            return XCTFail("Expected pen packet for Deco MW USB")
+        }
+        XCTAssertEqual(pen.rawX, 40640)
+        XCTAssertEqual(pen.rawY, 25400)
+        XCTAssertEqual(pen.rawPressure, 4096)
+        XCTAssertEqual(pen.tiltX, -30)
+        XCTAssertEqual(pen.tiltY, 30)
+        XCTAssertTrue(pen.tipSwitch)
+    }
+
+    func testDecoMWBluetoothReport07PenAndOutOfRange() {
+        // 10-byte BLE HOGP Report ID 0x07: InRange (0x20) | B1 (0x02) | Tip (0x01) = 0x23
+        let raw: [UInt8] = [
+            0x07, 0x23,
+            0x50, 0x57, // X = 22352 (0x5750)
+            0x92, 0x36, // Y = 13970 (0x3692)
+            0xFF, 0x1F, // Pressure = 8191 (0x1FFF)
+            0xE2, 0x2D  // Tilt (-30, +45)
+        ]
+
+        guard case .pen(let pen) = HIDReportParser.parse(raw, spec: .decoMWBluetooth) else {
+            return XCTFail("Expected pen packet for Deco MW BLE Report 0x07")
+        }
+        XCTAssertEqual(pen.rawX, 22352)
+        XCTAssertEqual(pen.rawY, 13970)
+        XCTAssertEqual(pen.rawPressure, 8191)
+        XCTAssertEqual(pen.tiltX, -30)
+        XCTAssertEqual(pen.tiltY, 45)
+        XCTAssertTrue(pen.tipSwitch)
+        XCTAssertTrue(pen.button1)
+        XCTAssertFalse(pen.button2)
+        XCTAssertTrue(pen.inRange)
+
+        // Upper barrel button via Eraser bit (0x04) while InRange (0x20).
+        let b2Raw: [UInt8] = [0x07, 0x24, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00]
+        guard case .pen(let b2Pen) = HIDReportParser.parse(b2Raw, spec: .decoMWBluetooth) else {
+            return XCTFail("Expected pen packet for B2")
+        }
+        XCTAssertTrue(b2Pen.button2)
+
+        // Out-of-range (InRange bit cleared, no switches pressed).
+        let oorRaw: [UInt8] = [0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        XCTAssertEqual(HIDReportParser.parse(oorRaw, spec: .decoMWBluetooth), .outOfRange)
+
+        // Stripped 9-byte payload normalization for Report ID 0x07.
+        let stripped = Array(raw.dropFirst())
+        let normalized = stripped.withUnsafeBufferPointer {
+            HIDReportParser.normalizeReport(reportID: 0x07, bytes: $0, expectedLength: 10, protocolKind: .standardHIDDigitizer)
+        }
+        XCTAssertEqual(normalized, raw)
+    }
+
+    func testDecoMWBluetoothReport06KeyboardAndReport09Fallback() {
+        // Report ID 0x06: LGUI (0x08) | LShift (0x02) = 0x0A, usage 0x1D ('Z').
+        let kbRaw: [UInt8] = [0x06, 0x0A, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x00]
+        guard case .hidKeyboard(let kb) = HIDReportParser.parse(kbRaw, spec: .decoMWBluetooth) else {
+            return XCTFail("Expected hidKeyboard packet for BLE Report 0x06")
+        }
+        XCTAssertFalse(kb.isEmpty)
+        XCTAssertEqual(kb.toKeyShortcut(), KeyShortcut(keyCode: VirtualKeyCode.z, modifiers: [.shift, .command]))
+
+        let kbRelease: [UInt8] = [0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+        guard case .hidKeyboard(let rel) = HIDReportParser.parse(kbRelease, spec: .decoMWBluetooth) else {
+            return XCTFail("Expected empty hidKeyboard packet on release")
+        }
+        XCTAssertTrue(rel.isEmpty)
+
+        // Stripped 7-byte payload normalization for Report ID 0x06.
+        let strippedKB = Array(kbRaw.dropFirst())
+        let normalizedKB = strippedKB.withUnsafeBufferPointer {
+            HIDReportParser.normalizeReport(reportID: 0x06, bytes: $0, expectedLength: 10, protocolKind: .standardHIDDigitizer)
+        }
+        XCTAssertEqual(normalizedKB, kbRaw)
+
+        // Report ID 0x09 pointer fallback scaling max values (32767, 32767, 2047) -> (22352, 13970, 8191).
+        let ptrRaw: [UInt8] = [0x09, 0x01, 0xFF, 0x7F, 0xFF, 0x7F, 0xFF, 0x07]
+        guard case .pen(let ptr) = HIDReportParser.parse(ptrRaw, spec: .decoMWBluetooth) else {
+            return XCTFail("Expected pen packet for BLE Report 0x09 fallback")
+        }
+        XCTAssertEqual(ptr.rawX, 22352)
+        XCTAssertEqual(ptr.rawY, 13970)
+        XCTAssertEqual(ptr.rawPressure, 8191)
+        XCTAssertTrue(ptr.tipSwitch)
+    }
+}

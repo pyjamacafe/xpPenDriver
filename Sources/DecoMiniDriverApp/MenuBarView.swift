@@ -49,7 +49,7 @@ struct MenuBarView: View {
             }
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(viewModel.telemetry.connectedDevice?.spec.name ?? "XP-Pen Deco mini7")
+                Text(viewModel.telemetry.connectedDevice?.spec.name ?? "XP-Pen Deco Tablet")
                     .font(.headline)
                     .lineLimit(1)
                 HStack(spacing: 6) {
@@ -363,12 +363,15 @@ struct MenuBarView: View {
 
     private var statusSubtitle: String {
         guard let dev = viewModel.telemetry.connectedDevice else {
-            return "Disconnected — waiting for USB"
+            return "Disconnected — waiting for USB / Bluetooth"
         }
         if !viewModel.config.driverEnabled { return "Paused" }
         if viewModel.config.dryRunMode { return "Connected • Monitor-Only" }
-        if !dev.initReportSucceeded { return "Connected • Init failed" }
-        return viewModel.telemetry.inRange ? (viewModel.telemetry.tipDown ? "Drawing" : "Pen hovering") : "Connected • Ready"
+        if dev.spec.requiresInitReport && !dev.initReportSucceeded { return "Connected • Init failed" }
+        let transportTag = dev.spec.transport.isWireless ? "Bluetooth • " : ""
+        return viewModel.telemetry.inRange
+            ? (viewModel.telemetry.tipDown ? "\(transportTag)Drawing" : "\(transportTag)Pen hovering")
+            : "\(transportTag)Connected • Ready"
     }
 
     private var missingPermissionsText: String {

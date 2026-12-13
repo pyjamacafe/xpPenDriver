@@ -62,10 +62,43 @@ public struct AuxReport: Sendable, Equatable {
     }
 }
 
+/// Decoded USB/BLE HID keyboard report (e.g. Deco MW Bluetooth Report ID `0x06`).
+public struct HIDKeyboardReport: Sendable, Equatable {
+    /// Standard USB HID modifier bitmask (bits 0..7 = LCtrl, LShift, LAlt, LGUI, RCtrl, RShift, RAlt, RGUI).
+    public let modifierMask: UInt8
+    /// Non-zero USB HID Keyboard/Keypad usage codes (Usage Page `0x07`).
+    public let usageCodes: [UInt8]
+    public let reportID: UInt8
+
+    public init(modifierMask: UInt8, usageCodes: [UInt8], reportID: UInt8 = 0x06) {
+        self.modifierMask = modifierMask
+        self.usageCodes = usageCodes.filter { $0 != 0 }
+        self.reportID = reportID
+    }
+
+    public var isEmpty: Bool {
+        modifierMask == 0 && usageCodes.isEmpty
+    }
+
+    /// Converts this USB HID keyboard report into a macOS `KeyShortcut` if its modifiers/primary key are mappable.
+    public func toKeyShortcut() -> KeyShortcut? {
+        var mods: [ModifierKey] = []
+        if (modifierMask & 0x11) != 0 { mods.append(.control) }
+        if (modifierMask & 0x44) != 0 { mods.append(.option) }
+        if (modifierMask & 0x22) != 0 { mods.append(.shift) }
+        if (modifierMask & 0x88) != 0 { mods.append(.command) }
+
+        let keyCode = usageCodes.first.flatMap { HIDReportParser.macVirtualKeyCode(forUSBHIDUsage: $0) }
+        let shortcut = KeyShortcut(keyCode: keyCode, modifiers: mods)
+        return shortcut.isEmpty ? nil : shortcut
+    }
+}
+
 /// High-level packet classification produced by `HIDReportParser`.
 public enum TabletPacket: Sendable, Equatable {
     case pen(PenReport)
     case aux(AuxReport)
+    case hidKeyboard(HIDKeyboardReport)
     case outOfRange
     case initEcho(status: UInt8)
     case idle(status: UInt8)
@@ -121,12 +154,29 @@ public enum HIDReportParser {
     public static func normalizeReport(
         reportID: Int,
         bytes: UnsafeBufferPointer<UInt8>,
-        expectedLength: Int = 12
+        expectedLength: Int = 12,
+        protocolKind: HIDProtocolKind = .xpPenVendor
     ) -> [UInt8] {
         guard let base = bytes.baseAddress, bytes.count > 0 else { return [] }
-        if bytes.count == expectedLength - 1 && reportID == 0x02 {
+
+        let shouldPrependID: Bool
+        switch protocolKind {
+        case .xpPenVendor:
+            shouldPrependID = (reportID == 0x02 && bytes.count == expectedLength - 1)
+        case .standardHIDDigitizer:
+            switch reportID {
+            case 0x07:
+                shouldPrependID = (bytes.count == 9)
+            case 0x06, 0x09:
+                shouldPrependID = (bytes.count == 7)
+            default:
+                shouldPrependID = (reportID > 0 && bytes.count == expectedLength - 1 && base[0] != UInt8(truncatingIfNeeded: reportID))
+            }
+        }
+
+        if shouldPrependID {
             var out = [UInt8]()
-            out.reserveCapacity(expectedLength)
+            out.reserveCapacity(bytes.count + 1)
             out.append(UInt8(truncatingIfNeeded: reportID))
             out.append(contentsOf: UnsafeBufferPointer(start: base, count: bytes.count))
             return out
@@ -135,6 +185,44 @@ public enum HIDReportParser {
     }
 
     public static func parse(_ report: [UInt8]) -> TabletPacket {
+        parse(
+            report,
+            protocolKind: .xpPenVendor,
+            pressureMask: 0xFFFF,
+            maxX: DeviceSpec.decoMini7V2.maxX,
+            maxY: DeviceSpec.decoMini7V2.maxY,
+            maxPressure: DeviceSpec.decoMini7V2.maxPressure
+        )
+    }
+
+    public static func parse(_ report: [UInt8], spec: DeviceSpec) -> TabletPacket {
+        parse(
+            report,
+            protocolKind: spec.protocolKind,
+            pressureMask: spec.pressureMask,
+            maxX: spec.maxX,
+            maxY: spec.maxY,
+            maxPressure: spec.maxPressure
+        )
+    }
+
+    public static func parse(
+        _ report: [UInt8],
+        protocolKind: HIDProtocolKind,
+        pressureMask: UInt16 = 0xFFFF,
+        maxX: UInt32 = DeviceSpec.decoMini7V2.maxX,
+        maxY: UInt32 = DeviceSpec.decoMini7V2.maxY,
+        maxPressure: UInt16 = DeviceSpec.decoMini7V2.maxPressure
+    ) -> TabletPacket {
+        switch protocolKind {
+        case .xpPenVendor:
+            return parseXPPenVendor(report, pressureMask: pressureMask)
+        case .standardHIDDigitizer:
+            return parseStandardHIDDigitizer(report, pressureMask: pressureMask, maxX: maxX, maxY: maxY, maxPressure: maxPressure)
+        }
+    }
+
+    private static func parseXPPenVendor(_ report: [UInt8], pressureMask: UInt16) -> TabletPacket {
         guard report.count >= 8 else {
             return .ignored(reason: "Short report (\(report.count) bytes)")
         }
@@ -180,7 +268,7 @@ public enum HIDReportParser {
 
         let rawX = xLow | xHigh
         let rawY = yLow | yHigh
-        let rawPressure = UInt16(report[6]) | (UInt16(report[7]) << 8)
+        let rawPressure = (UInt16(report[6]) | (UInt16(report[7]) << 8)) & pressureMask
 
         let tiltX: Int8 = report.count >= 10 ? Int8(bitPattern: report[8]) : 0
         let tiltY: Int8 = report.count >= 10 ? Int8(bitPattern: report[9]) : 0
@@ -208,6 +296,101 @@ public enum HIDReportParser {
         )
     }
 
+    /// Parses standard BLE HOGP reports emitted by XP-Pen Deco MW (`0x28BD:0x0936`):
+    /// - Report ID `0x07` (10 bytes): Standard HID Pen Digitizer (`UsagePage 0x0D / Usage 0x02`)
+    /// - Report ID `0x06` (8 bytes): Standard HID Keyboard (`UsagePage 0x01 / Usage 0x06`)
+    /// - Report ID `0x09` (8 bytes): Standard HID Mouse / Pointer fallback (`UsagePage 0x01 / Usage 0x02`)
+    private static func parseStandardHIDDigitizer(
+        _ report: [UInt8],
+        pressureMask: UInt16,
+        maxX: UInt32,
+        maxY: UInt32,
+        maxPressure: UInt16
+    ) -> TabletPacket {
+        guard report.count >= 8 else {
+            return .ignored(reason: "Short BLE report (\(report.count) bytes)")
+        }
+
+        let reportID = report[0]
+        switch reportID {
+        case 0x07:
+            let status = report[1]
+            let tipSwitch = (status & 0x01) != 0     // Usage 0x42 Tip Switch
+            let button1 = (status & 0x02) != 0       // Usage 0x44 Barrel Switch (lower)
+            let eraserBit = (status & 0x04) != 0     // Usage 0x45 Eraser (upper barrel / eraser)
+            let invertBit = (status & 0x08) != 0     // Usage 0x3C Invert
+            let inRange = (status & 0x20) != 0       // Usage 0x32 In Range
+
+            if !inRange && !tipSwitch && !button1 && !eraserBit && !invertBit {
+                return .outOfRange
+            }
+
+            let rawX = UInt32(report[2]) | (UInt32(report[3]) << 8)
+            let rawY = UInt32(report[4]) | (UInt32(report[5]) << 8)
+            let rawPressure = (UInt16(report[6]) | (UInt16(report[7]) << 8)) & pressureMask
+            let tiltX: Int8 = report.count >= 10 ? Int8(bitPattern: report[8]) : 0
+            let tiltY: Int8 = report.count >= 10 ? Int8(bitPattern: report[9]) : 0
+
+            // X3 Elite stylus has 2 barrel buttons and no tail eraser; treat Usage 0x45/0x3C as B2 so Pen Button 2 bindings work cleanly.
+            let button2 = eraserBit || invertBit
+            let effectiveInRange = inRange || tipSwitch || rawPressure > 0
+
+            return .pen(
+                PenReport(
+                    rawX: rawX,
+                    rawY: rawY,
+                    rawPressure: rawPressure,
+                    tiltX: tiltX,
+                    tiltY: tiltY,
+                    tipSwitch: tipSwitch,
+                    button1: button1,
+                    button2: button2,
+                    eraser: false,
+                    inRange: effectiveInRange,
+                    statusByte: status
+                )
+            )
+
+        case 0x09:
+            // Mouse/pointer fallback collection (X/Y in 0..32767, pressure in 0..2047).
+            let status = report[1]
+            let tipSwitch = (status & 0x01) != 0
+            let button1 = (status & 0x02) != 0
+            let button2 = (status & 0x04) != 0
+            let rawX15 = min(UInt32(report[2]) | (UInt32(report[3]) << 8), 32767)
+            let rawY15 = min(UInt32(report[4]) | (UInt32(report[5]) << 8), 32767)
+            let rawP11 = min((UInt16(report[6]) | (UInt16(report[7]) << 8)) & 0x07FF, 2047)
+
+            let scaledX = UInt32((UInt64(rawX15) * UInt64(maxX)) / 32767)
+            let scaledY = UInt32((UInt64(rawY15) * UInt64(maxY)) / 32767)
+            let scaledP = UInt16((UInt32(rawP11) * UInt32(maxPressure)) / 2047)
+
+            return .pen(
+                PenReport(
+                    rawX: scaledX,
+                    rawY: scaledY,
+                    rawPressure: scaledP,
+                    tiltX: 0,
+                    tiltY: 0,
+                    tipSwitch: tipSwitch,
+                    button1: button1,
+                    button2: button2,
+                    eraser: false,
+                    inRange: true,
+                    statusByte: status
+                )
+            )
+
+        case 0x06:
+            let modMask = report[1]
+            let keySlice = Array(report[2..<min(report.count, 8)]).filter { $0 != 0 }
+            return .hidKeyboard(HIDKeyboardReport(modifierMask: modMask, usageCodes: keySlice, reportID: 0x06))
+
+        default:
+            return .ignored(reason: String(format: "Unexpected BLE report ID 0x%02X", reportID))
+        }
+    }
+
     public static func describe(_ packet: TabletPacket) -> String {
         switch packet {
         case .pen(let p):
@@ -221,6 +404,16 @@ public enum HIDReportParser {
         case .aux(let a):
             let keys = a.pressedIndices(count: 8).map { "K\($0 + 1)" }
             return keys.isEmpty ? "AUX release" : "AUX \(keys.joined(separator: "+"))"
+        case .hidKeyboard(let kb):
+            if kb.isEmpty {
+                return "BLE_KEY release"
+            }
+            if let shortcut = kb.toKeyShortcut() {
+                let rawCodes = kb.usageCodes.map { String(format: "0x%02X", $0) }.joined(separator: ",")
+                return String(format: "BLE_KEY %@ (mod=0x%02X keys=[%@])", shortcut.displayString, kb.modifierMask, rawCodes)
+            }
+            let rawCodes = kb.usageCodes.map { String(format: "0x%02X", $0) }.joined(separator: ",")
+            return String(format: "BLE_KEY mod=0x%02X keys=[%@]", kb.modifierMask, rawCodes)
         case .outOfRange:
             return "OUT_OF_RANGE"
         case .initEcho(let s):
@@ -229,6 +422,86 @@ public enum HIDReportParser {
             return String(format: "IDLE (0x%02X)", s)
         case .ignored(let reason):
             return "IGNORED: \(reason)"
+        }
+    }
+
+    /// Maps standard USB HID Keyboard/Keypad usage codes (Usage Page 0x07) to macOS Carbon virtual key codes.
+    public static func macVirtualKeyCode(forUSBHIDUsage usage: UInt8) -> UInt16? {
+        switch usage {
+        case 0x04: return VirtualKeyCode.a
+        case 0x05: return VirtualKeyCode.b
+        case 0x06: return VirtualKeyCode.c
+        case 0x07: return VirtualKeyCode.d
+        case 0x08: return VirtualKeyCode.e
+        case 0x09: return VirtualKeyCode.f
+        case 0x0A: return VirtualKeyCode.g
+        case 0x0B: return VirtualKeyCode.h
+        case 0x0C: return VirtualKeyCode.i
+        case 0x0D: return VirtualKeyCode.j
+        case 0x0E: return VirtualKeyCode.k
+        case 0x0F: return VirtualKeyCode.l
+        case 0x10: return VirtualKeyCode.m
+        case 0x11: return VirtualKeyCode.n
+        case 0x12: return VirtualKeyCode.o
+        case 0x13: return VirtualKeyCode.p
+        case 0x14: return VirtualKeyCode.q
+        case 0x15: return VirtualKeyCode.r
+        case 0x16: return VirtualKeyCode.s
+        case 0x17: return VirtualKeyCode.t
+        case 0x18: return VirtualKeyCode.u
+        case 0x19: return VirtualKeyCode.v
+        case 0x1A: return VirtualKeyCode.w
+        case 0x1B: return VirtualKeyCode.x
+        case 0x1C: return VirtualKeyCode.y
+        case 0x1D: return VirtualKeyCode.z
+        case 0x1E: return VirtualKeyCode.one
+        case 0x1F: return VirtualKeyCode.two
+        case 0x20: return VirtualKeyCode.three
+        case 0x21: return VirtualKeyCode.four
+        case 0x22: return VirtualKeyCode.five
+        case 0x23: return VirtualKeyCode.six
+        case 0x24: return VirtualKeyCode.seven
+        case 0x25: return VirtualKeyCode.eight
+        case 0x26: return VirtualKeyCode.nine
+        case 0x27: return VirtualKeyCode.zero
+        case 0x28: return VirtualKeyCode.returnKey
+        case 0x29: return VirtualKeyCode.escape
+        case 0x2A: return VirtualKeyCode.delete
+        case 0x2B: return VirtualKeyCode.tab
+        case 0x2C: return VirtualKeyCode.space
+        case 0x2D: return VirtualKeyCode.minus
+        case 0x2E: return VirtualKeyCode.equal
+        case 0x2F: return VirtualKeyCode.leftBracket
+        case 0x30: return VirtualKeyCode.rightBracket
+        case 0x31: return VirtualKeyCode.backslash
+        case 0x33: return VirtualKeyCode.semicolon
+        case 0x34: return VirtualKeyCode.quote
+        case 0x35: return VirtualKeyCode.grave
+        case 0x36: return VirtualKeyCode.comma
+        case 0x37: return VirtualKeyCode.period
+        case 0x38: return VirtualKeyCode.slash
+        case 0x3A: return VirtualKeyCode.f1
+        case 0x3B: return VirtualKeyCode.f2
+        case 0x3C: return VirtualKeyCode.f3
+        case 0x3D: return VirtualKeyCode.f4
+        case 0x3E: return VirtualKeyCode.f5
+        case 0x3F: return VirtualKeyCode.f6
+        case 0x40: return VirtualKeyCode.f7
+        case 0x41: return VirtualKeyCode.f8
+        case 0x42: return VirtualKeyCode.f9
+        case 0x43: return VirtualKeyCode.f10
+        case 0x44: return VirtualKeyCode.f11
+        case 0x45: return VirtualKeyCode.f12
+        case 0x4A: return VirtualKeyCode.home
+        case 0x4B: return VirtualKeyCode.pageUp
+        case 0x4C: return VirtualKeyCode.forwardDelete
+        case 0x4D: return VirtualKeyCode.end
+        case 0x4E: return VirtualKeyCode.pageDown
+        case 0x4F: return VirtualKeyCode.rightArrow
+        case 0x50: return VirtualKeyCode.leftArrow
+        case 0x51: return VirtualKeyCode.downArrow
+        case 0x52: return VirtualKeyCode.upArrow
+        default: return nil
         }
     }
 }

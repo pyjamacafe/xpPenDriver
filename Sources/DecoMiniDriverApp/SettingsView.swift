@@ -521,9 +521,9 @@ struct OverviewTabView: View {
 
             // Hero Device Status Card
             SettingsCard(
-                title: viewModel.telemetry.connectedDevice?.spec.name ?? "XP-Pen Deco mini7",
-                subtitle: viewModel.telemetry.connectedDevice.map { "USB \($0.spec.hexIdentifier) • \($0.manufacturerString)" } ?? "Supports Deco mini7 V2 (0x0948) and V1 (0x0928)",
-                systemImage: "rectangle.and.pencil.and.ellipsis",
+                title: viewModel.telemetry.connectedDevice?.spec.name ?? "XP-Pen Deco Tablet",
+                subtitle: viewModel.telemetry.connectedDevice.map { "\($0.spec.transport.displayName) \($0.spec.hexIdentifier) • \($0.manufacturerString)" } ?? "Supports Deco mini7 / V2 (USB) and Deco MW (Bluetooth & USB)",
+                systemImage: viewModel.telemetry.connectedDevice?.spec.transport.isWireless == true ? "dot.radiowaves.left.and.right" : "rectangle.and.pencil.and.ellipsis",
                 tint: heroStatus.color == .secondary ? .accentColor : heroStatus.color
             ) {
                 HStack(spacing: 10) {
@@ -546,7 +546,11 @@ struct OverviewTabView: View {
                             specCell("Active Area", String(format: "%.1f × %.1f mm", dev.spec.widthMM, dev.spec.heightMM))
                             specCell("Logical Max", "\(dev.spec.maxX) × \(dev.spec.maxY)")
                             specCell("Pressure Levels", "\(Int(dev.spec.maxPressure) + 1) levels")
-                            specCell("Vendor Init", dev.initReportSucceeded ? "OK (02 B0 04)" : "Failed", tint: dev.initReportSucceeded ? .green : .red)
+                            if dev.spec.requiresInitReport {
+                                specCell("Vendor Init", dev.initReportSucceeded ? "OK (02 B0 04)" : "Failed", tint: dev.initReportSucceeded ? .green : .red)
+                            } else {
+                                specCell("HID Mode", "BLE HOGP (Native)", tint: .green)
+                            }
                             specCell("Open Mode", dev.seized ? "Exclusive (Seized)" : "Shared")
                             specCell("Live Poll Rate", viewModel.telemetry.reportRateHz > 1 ? String(format: "%.0f Hz", viewModel.telemetry.reportRateHz) : "Idle")
                         }
@@ -556,8 +560,8 @@ struct OverviewTabView: View {
                                 LazyVGrid(columns: [
                                     GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())
                                 ], alignment: .leading, spacing: 8) {
-                                    specCell("USB VID:PID", dev.spec.hexIdentifier)
-                                    specCell("HID Usage", "Page 0xFF0A / Usage 1")
+                                    specCell("\(dev.spec.transport.displayName) VID:PID", dev.spec.hexIdentifier)
+                                    specCell("HID Usage", dev.spec.usageSummary)
                                     specCell("Report Sizes", "In \(dev.maxInputReportSize)B • Out \(dev.maxOutputReportSize)B")
                                 }
                                 .padding(.top, 6)
@@ -567,8 +571,10 @@ struct OverviewTabView: View {
                         }
 
                         HStack(spacing: 8) {
-                            Button("Re-send Init Packet") {
-                                viewModel.reinitializeDevice()
+                            if dev.spec.requiresInitReport {
+                                Button("Re-send Init Packet") {
+                                    viewModel.reinitializeDevice()
+                                }
                             }
                             Button("Reconnect HID") {
                                 viewModel.restartHIDTransport()
@@ -592,7 +598,7 @@ struct OverviewTabView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("No tablet connected")
                                 .font(.subheadline.weight(.semibold))
-                            Text("Plug in your XP-Pen Deco mini7 via USB to begin receiving vendor HID reports on page 0xFF0A.")
+                            Text("Connect your XP-Pen Deco mini7 (USB) or Deco MW (Bluetooth LE or USB) to begin receiving HID reports.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -625,7 +631,7 @@ struct OverviewTabView: View {
                     )
                     toggleRow(
                         title: "Exclusive HID seize on connect",
-                        detail: "Requests dedicated USB HID access. Recommended only when no other tablet driver is running.",
+                        detail: "Requests dedicated USB HID access (Bluetooth LE tablets seize automatically while active to prevent duplicate macOS input).",
                         isOn: Binding(
                             get: { viewModel.config.seizeDevice },
                             set: { viewModel.updateSeizeDevice($0) }
@@ -1138,15 +1144,15 @@ struct OverviewTabView: View {
     private func inputMonitoringDetail(for state: InputMonitoringState) -> String {
         switch state {
         case .granted:
-            return "macOS allows reading raw USB HID reports from the tablet."
+            return "macOS allows reading raw USB and Bluetooth HID reports from the tablet."
         case .activeViaVendorHID:
-            return "Receiving live HID input on vendor interface 0xFF0A. macOS reports Input Monitoring as ungranted (or cached until relaunch) — optional unless input stops."
+            return "Receiving live HID input from the tablet. macOS reports Input Monitoring as ungranted (or cached until relaunch) — optional unless input stops."
         case .blocked:
             return "Blocked by macOS (kIOReturnNotPermitted). Enable DecoMiniDriver in Input Monitoring, then Quit & Relaunch."
         case .denied:
             return "Previously denied or invalidated by a rebuild (macOS won't re-prompt). Enable it in System Settings and relaunch, or reset the entry."
         case .unknown:
-            return "Reads raw USB HID reports from the tablet (often covered automatically once Accessibility is granted and the app relaunches)."
+            return "Reads raw USB / Bluetooth HID reports from the tablet (often covered automatically once Accessibility is granted and the app relaunches)."
         }
     }
 

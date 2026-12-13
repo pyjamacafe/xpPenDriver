@@ -4,6 +4,7 @@ import DecoMiniCore
 /// Interactive visual diagram of the XP-Pen Deco mini7 showing its 8 physical express keys
 /// (two groups of four: K1–K4 and K5–K8) with live press highlighting and click-to-select.
 struct TabletDiagramView: View {
+    var deviceName: String = "Deco mini7"
     let rotation: TabletRotation
     let expressKeys: [ButtonAction]
     let activeMask: UInt32
@@ -58,7 +59,7 @@ struct TabletDiagramView: View {
             .frame(maxWidth: rotation.isPortrait ? 330 : 460)
             .frame(height: rotation.isPortrait ? 305 : 246)
 
-            Text("Click any key on the tablet to edit it, or press a physical key on your Deco mini7 to select it live.")
+            Text("Click any key on the tablet to edit it, or press a physical key on your \(deviceName) to select it live.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -195,7 +196,7 @@ struct TabletDiagramView: View {
                         .font(.system(size: 11, weight: .semibold, design: .rounded))
                         .tracking(2.5)
                         .foregroundStyle(.white.opacity(0.20))
-                    Text("Deco mini7")
+                    Text(deviceName)
                         .font(.system(size: 9, weight: .regular, design: .rounded))
                         .foregroundStyle(.white.opacity(0.16))
                 }

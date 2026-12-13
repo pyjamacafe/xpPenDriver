@@ -15,13 +15,15 @@ public extension HIDTabletTransportDelegate {
     func transport(_ transport: HIDTabletTransport, didUpdateAccessDenied denied: Bool) {}
 }
 
-/// Manages the native `IOHIDManager` connection to an XP-Pen Deco mini7 / mini7 V2 vendor HID interface
-/// (`UsagePage = 0xFF0A`, `Usage = 0x01`) on a dedicated high-priority `CFRunLoop` thread.
+/// Manages the native `IOHIDManager` connection to supported XP-Pen Deco HID interfaces
+/// (both USB vendor `UsagePage = 0xFF0A` and Bluetooth LE HOGP `UsagePage = 0x0001 / Usage = 0x02`)
+/// on a dedicated high-priority `CFRunLoop` thread.
 public final class HIDTabletTransport: @unchecked Sendable {
     public weak var delegate: HIDTabletTransportDelegate?
 
     private let specs: [DeviceSpec]
     private var shouldSeizeDevice: Bool
+    private var autoSeizePreferredDevices: Bool
     private var sendInitOnConnect: Bool
 
     private let stateLock = NSLock()
@@ -31,6 +33,7 @@ public final class HIDTabletTransport: @unchecked Sendable {
 
     // Accessed strictly on the HID RunLoop thread.
     private var manager: IOHIDManager?
+    private var matchedDevices: [(device: IOHIDDevice, spec: DeviceSpec)] = []
     private var activeDevice: IOHIDDevice?
     private var activeSpec: DeviceSpec?
     private var activeInfo: ConnectedDeviceInfo?
@@ -41,10 +44,12 @@ public final class HIDTabletTransport: @unchecked Sendable {
     public init(
         specs: [DeviceSpec] = DeviceSpec.supportedDevices,
         seizeDevice: Bool = false,
+        autoSeizePreferredDevices: Bool = true,
         sendInitOnConnect: Bool = true
     ) {
         self.specs = specs
         self.shouldSeizeDevice = seizeDevice
+        self.autoSeizePreferredDevices = autoSeizePreferredDevices
         self.sendInitOnConnect = sendInitOnConnect
     }
 
@@ -54,14 +59,36 @@ public final class HIDTabletTransport: @unchecked Sendable {
 
     public func setSeizeDevice(_ seize: Bool) {
         stateLock.lock()
-        let changed = shouldSeizeDevice != seize
-        shouldSeizeDevice = seize
+        let auto = autoSeizePreferredDevices
+        stateLock.unlock()
+        setSeizePolicy(explicitSeize: seize, autoSeizePreferredDevices: auto)
+    }
+
+    /// Updates both explicit user seize and automatic seize for devices that prefer exclusive access (e.g. BLE HOGP).
+    /// Re-opens the active device only when its effective seize state actually changes.
+    public func setSeizePolicy(explicitSeize: Bool, autoSeizePreferredDevices: Bool) {
+        stateLock.lock()
+        let prevExplicit = shouldSeizeDevice
+        let prevAuto = self.autoSeizePreferredDevices
+        shouldSeizeDevice = explicitSeize
+        self.autoSeizePreferredDevices = autoSeizePreferredDevices
         let running = isRunning
+        let rl = runLoop
         stateLock.unlock()
 
-        if changed && running {
-            restart()
+        guard running, let rl, (prevExplicit != explicitSeize || prevAuto != autoSeizePreferredDevices) else {
+            return
         }
+
+        CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
+            guard let self, let device = self.activeDevice, let spec = self.activeSpec else { return }
+            let wantSeize = explicitSeize || (autoSeizePreferredDevices && spec.prefersExclusiveSeize)
+            let currentlySeized = self.activeInfo?.seized ?? false
+            guard wantSeize != currentlySeized else { return }
+            self.detachActiveDevice(notify: false)
+            self.activateDevice(device, spec: spec)
+        }
+        CFRunLoopWakeUp(rl)
     }
 
     public func start() {
@@ -138,7 +165,15 @@ public final class HIDTabletTransport: @unchecked Sendable {
 
         CFRunLoopPerformBlock(rl, CFRunLoopMode.defaultMode.rawValue) { [weak self] in
             guard let self, let device = self.activeDevice, let spec = self.activeSpec else { return }
-            let maxOut = self.intProperty(device, key: kIOHIDMaxOutputReportSizeKey) ?? 20
+            guard spec.requiresInitReport else {
+                self.delegate?.transport(
+                    self,
+                    didEncounterMessage: "\(spec.name) uses native \(spec.transport.displayName) HID (no vendor init report required).",
+                    isError: false
+                )
+                return
+            }
+            let maxOut = self.intProperty(device, key: kIOHIDMaxOutputReportSizeKey) ?? spec.outputReportLength
             let (ok, err) = self.sendInitReport(device: device, spec: spec, maxOutputSize: maxOut)
             if ok {
                 self.delegate?.transport(self, didEncounterMessage: "Re-sent vendor init report (02 B0 04).", isError: false)
@@ -151,6 +186,7 @@ public final class HIDTabletTransport: @unchecked Sendable {
                     spec: old.spec,
                     productString: old.productString,
                     manufacturerString: old.manufacturerString,
+                    transportString: old.transportString,
                     locationID: old.locationID,
                     maxInputReportSize: old.maxInputReportSize,
                     maxOutputReportSize: old.maxOutputReportSize,
@@ -189,6 +225,7 @@ public final class HIDTabletTransport: @unchecked Sendable {
             return [
                 "product": str(kIOHIDProductKey),
                 "manufacturer": str(kIOHIDManufacturerKey),
+                "transport": str(kIOHIDTransportKey),
                 "vid": String(format: "0x%04X (%d)", vid, vid),
                 "pid": String(format: "0x%04X (%d)", pid, pid),
                 "usagePage": String(format: "0x%04X (%d)", up, up),
@@ -199,7 +236,11 @@ public final class HIDTabletTransport: @unchecked Sendable {
                 "location": String(format: "0x%08X", num(kIOHIDLocationIDKey)),
                 "intervalUs": "\(num(kIOHIDReportIntervalKey))"
             ]
-        }.sorted { ($0["usagePage"] ?? "") < ($1["usagePage"] ?? "") }
+        }.sorted {
+            let lhs = ($0["transport"] ?? "", $0["usagePage"] ?? "")
+            let rhs = ($1["transport"] ?? "", $1["usagePage"] ?? "")
+            return lhs < rhs
+        }
     }
 
     // MARK: - RunLoop Thread Lifecycle
@@ -259,6 +300,7 @@ public final class HIDTabletTransport: @unchecked Sendable {
     }
 
     private func teardownOnRunLoop() {
+        matchedDevices.removeAll()
         detachActiveDevice(notify: true)
 
         if let mgr = manager {
@@ -276,19 +318,52 @@ public final class HIDTabletTransport: @unchecked Sendable {
     }
 
     fileprivate func handleDeviceMatched(_ device: IOHIDDevice) {
-        // Keep the first attached supported tablet active.
-        if activeDevice != nil { return }
-
         let vid = intProperty(device, key: kIOHIDVendorIDKey) ?? 0
         let pid = intProperty(device, key: kIOHIDProductIDKey) ?? 0
-        guard let spec = specs.first(where: { $0.vendorID == vid && $0.productID == pid }) else {
+        let usagePage = intProperty(device, key: kIOHIDPrimaryUsagePageKey) ?? 0
+        let usage = intProperty(device, key: kIOHIDPrimaryUsageKey) ?? 0
+        let transportStr = stringProperty(device, key: kIOHIDTransportKey)
+
+        guard let spec = DeviceSpec.match(
+            vendorID: vid,
+            productID: pid,
+            usagePage: usagePage,
+            usage: usage,
+            transportString: transportStr,
+            in: specs
+        ) else {
             return
         }
 
+        if !matchedDevices.contains(where: { CFEqual($0.device, device) }) {
+            matchedDevices.append((device: device, spec: spec))
+        }
+
+        if let currentSpec = activeSpec {
+            // Upgrade cleanly if a higher-priority transport attaches (e.g. USB vendor mode while BLE is active).
+            guard spec.connectionPriority > currentSpec.connectionPriority else { return }
+            detachActiveDevice(notify: false)
+        }
+
+        activateDevice(device, spec: spec)
+    }
+
+    private func selectBestAvailableDevice() {
+        guard activeDevice == nil else { return }
+        guard let best = matchedDevices.max(by: { $0.spec.connectionPriority < $1.spec.connectionPriority }) else {
+            return
+        }
+        activateDevice(best.device, spec: best.spec)
+    }
+
+    private func activateDevice(_ device: IOHIDDevice, spec: DeviceSpec) {
         stateLock.lock()
-        let wantSeize = shouldSeizeDevice
+        let explicitSeize = shouldSeizeDevice
+        let autoSeize = autoSeizePreferredDevices
         let wantInit = sendInitOnConnect
         stateLock.unlock()
+
+        let wantSeize = explicitSeize || (autoSeize && spec.prefersExclusiveSeize)
 
         var didSeize = false
         var openStatus: IOReturn
@@ -326,9 +401,10 @@ public final class HIDTabletTransport: @unchecked Sendable {
         delegate?.transport(self, didUpdateAccessDenied: false)
 
         let maxIn = max(intProperty(device, key: kIOHIDMaxInputReportSizeKey) ?? spec.inputReportLength, spec.inputReportLength)
-        let maxOut = intProperty(device, key: kIOHIDMaxOutputReportSizeKey) ?? 20
+        let maxOut = intProperty(device, key: kIOHIDMaxOutputReportSizeKey) ?? spec.outputReportLength
         let product = stringProperty(device, key: kIOHIDProductKey) ?? spec.name
         let manufacturer = stringProperty(device, key: kIOHIDManufacturerKey) ?? "UGTABLET"
+        let transportStr = stringProperty(device, key: kIOHIDTransportKey) ?? spec.transport.displayName
         let locationID = intProperty(device, key: kIOHIDLocationIDKey) ?? 0
         let reportInterval = intProperty(device, key: kIOHIDReportIntervalKey) ?? 0
 
@@ -349,7 +425,7 @@ public final class HIDTabletTransport: @unchecked Sendable {
 
         var initOK = true
         var initErr: Int32? = nil
-        if wantInit {
+        if wantInit && spec.requiresInitReport {
             let result = sendInitReport(device: device, spec: spec, maxOutputSize: maxOut)
             initOK = result.succeeded
             initErr = result.errorCode
@@ -369,6 +445,7 @@ public final class HIDTabletTransport: @unchecked Sendable {
             spec: spec,
             productString: product,
             manufacturerString: manufacturer,
+            transportString: transportStr,
             locationID: locationID,
             maxInputReportSize: maxIn,
             maxOutputReportSize: maxOut,
@@ -382,8 +459,10 @@ public final class HIDTabletTransport: @unchecked Sendable {
     }
 
     fileprivate func handleDeviceRemoved(_ device: IOHIDDevice) {
+        matchedDevices.removeAll { CFEqual($0.device, device) }
         guard let active = activeDevice, CFEqual(active, device) else { return }
         detachActiveDevice(notify: true)
+        selectBestAvailableDevice()
     }
 
     fileprivate func handleInputReport(
@@ -404,11 +483,13 @@ public final class HIDTabletTransport: @unchecked Sendable {
         guard result == kIOReturnSuccess, reportLength > 0 else { return }
         let timestamp = ProcessInfo.processInfo.systemUptime
         let expected = activeSpec?.inputReportLength ?? 12
+        let protocolKind = activeSpec?.protocolKind ?? .xpPenVendor
         let buf = UnsafeBufferPointer(start: reportPtr, count: Int(reportLength))
         let normalized = HIDReportParser.normalizeReport(
             reportID: Int(reportID),
             bytes: buf,
-            expectedLength: expected
+            expectedLength: expected,
+            protocolKind: protocolKind
         )
         guard !normalized.isEmpty else { return }
         delegate?.transport(self, didReceiveReport: normalized, reportID: normalized[0], timestamp: timestamp)

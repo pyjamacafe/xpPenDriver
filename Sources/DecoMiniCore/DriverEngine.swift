@@ -82,6 +82,7 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
     private var smoother = PointSmoother()
     private var currentSpec: DeviceSpec = .decoMini7V2
     private var prevExpressMask: UInt32 = 0
+    private var prevHIDKeyboard: HIDKeyboardReport?
     private var prevPenButton1Raw = false
     private var prevPenButton2Raw = false
     private var penButton1ActionActive = false
@@ -120,6 +121,7 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
         self.transport = HIDTabletTransport(
             specs: DeviceSpec.supportedDevices,
             seizeDevice: initialConfig.seizeDevice,
+            autoSeizePreferredDevices: initialConfig.driverEnabled && !initialConfig.dryRunMode,
             sendInitOnConnect: true
         )
         self.transport.delegate = self
@@ -151,14 +153,16 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
     }
 
     public func updateConfiguration(_ config: DriverConfig, activeProfile: TabletProfile) {
-        let prevSeize = inputsLock.withLock { state -> Bool in
-            let old = state.config.seizeDevice
+        let prev = inputsLock.withLock { state -> (seize: Bool, autoSeize: Bool) in
+            let oldSeize = state.config.seizeDevice
+            let oldAuto = state.config.driverEnabled && !state.config.dryRunMode
             state.config = config
             state.activeProfile = activeProfile
-            return old
+            return (oldSeize, oldAuto)
         }
-        if prevSeize != config.seizeDevice {
-            transport.setSeizeDevice(config.seizeDevice)
+        let nextAuto = config.driverEnabled && !config.dryRunMode
+        if prev.seize != config.seizeDevice || prev.autoSeize != nextAuto {
+            transport.setSeizePolicy(explicitSeize: config.seizeDevice, autoSeizePreferredDevices: nextAuto)
         }
     }
 
@@ -199,10 +203,15 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
         outputsLock.withLock { state in
             state.telemetry.connectedDevice = info
             state.telemetry.hidAccessDenied = false
-            state.telemetry.lastStatusMessage = info.initReportSucceeded
-                ? "Connected to \(info.productString) (\(info.spec.hexIdentifier))"
-                : "Connected to \(info.productString) — vendor init failed"
-            state.telemetry.lastStatusIsError = !info.initReportSucceeded
+            if !info.spec.requiresInitReport {
+                state.telemetry.lastStatusMessage = "Connected to \(info.spec.name) via \(info.transportString) (\(info.spec.hexIdentifier))"
+                state.telemetry.lastStatusIsError = false
+            } else {
+                state.telemetry.lastStatusMessage = info.initReportSucceeded
+                    ? "Connected to \(info.productString) (\(info.spec.hexIdentifier))"
+                    : "Connected to \(info.productString) — vendor init failed"
+                state.telemetry.lastStatusIsError = !info.initReportSucceeded
+            }
         }
         let handler = onDeviceChangeLock.withLock { $0 }
         handler?(info)
@@ -221,7 +230,7 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
             state.telemetry.penButton2Pressed = false
             state.telemetry.expressKeyMask = 0
             state.telemetry.reportRateHz = 0
-            state.telemetry.lastStatusMessage = "Tablet disconnected — waiting for USB device"
+            state.telemetry.lastStatusMessage = "Tablet disconnected — waiting for USB or Bluetooth device"
             state.telemetry.lastStatusIsError = false
         }
         let handler = onDeviceChangeLock.withLock { $0 }
@@ -260,7 +269,7 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
         packetCounter += 1
         updateReportRate(timestamp: timestamp)
 
-        let packet = HIDReportParser.parse(report)
+        let packet = HIDReportParser.parse(report, spec: currentSpec)
 
         if inputs.packetCaptureEnabled {
             let entry = RawPacketLogEntry(
@@ -286,6 +295,10 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
         case .aux(let aux):
             inputPacketCounter += 1
             processAuxReport(aux, timestamp: timestamp, profile: inputs.activeProfile, shouldInject: shouldInject)
+
+        case .hidKeyboard(let kb):
+            inputPacketCounter += 1
+            processHIDKeyboardReport(kb, timestamp: timestamp, profile: inputs.activeProfile, shouldInject: shouldInject)
 
         case .outOfRange:
             inputPacketCounter += 1
@@ -542,6 +555,33 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
         }
     }
 
+    private func processHIDKeyboardReport(
+        _ kb: HIDKeyboardReport,
+        timestamp: TimeInterval,
+        profile: TabletProfile,
+        shouldInject: Bool
+    ) {
+        if kb != prevHIDKeyboard {
+            prevHIDKeyboard = kb
+            if shouldInject && profile.expressKeysEnabled {
+                if kb.isEmpty {
+                    injector.endAction(for: .hidKeyboard)
+                } else if let shortcut = kb.toKeyShortcut() {
+                    injector.beginAction(.keyShortcut(shortcut), for: .hidKeyboard, timestamp: timestamp)
+                } else {
+                    injector.endAction(for: .hidKeyboard)
+                }
+            }
+        }
+
+        outputsLock.withLock { state in
+            state.telemetry.reportRateHz = measuredRateHz
+            state.telemetry.totalPackets = packetCounter
+            state.telemetry.inputPackets = inputPacketCounter
+            state.telemetry.hidAccessDenied = false
+        }
+    }
+
     private func processOutOfRange(profile: TabletProfile, shouldInject: Bool) {
         mapper.resetTracking()
         smoother.reset()
@@ -656,6 +696,7 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
         mapper.resetTracking()
         smoother.reset()
         prevExpressMask = 0
+        prevHIDKeyboard = nil
         prevPenButton1Raw = false
         prevPenButton2Raw = false
         penButton1ActionActive = false

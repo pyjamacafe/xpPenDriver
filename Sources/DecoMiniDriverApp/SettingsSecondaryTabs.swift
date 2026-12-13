@@ -51,6 +51,7 @@ struct ExpressKeysTabView: View {
             } content: {
                 HStack(alignment: .top, spacing: 16) {
                     TabletDiagramView(
+                        deviceName: viewModel.currentSpec.shortDisplayName,
                         rotation: profile.mapping.rotation,
                         expressKeys: profile.expressKeys,
                         activeMask: viewModel.telemetry.expressKeyMask,
@@ -562,7 +563,7 @@ struct DiagnosticsTabView: View {
 
             SettingsCard(
                 title: "Raw HID Packet Log",
-                subtitle: "Usage Page 0xFF0A • Report ID 0x02 (newest first)",
+                subtitle: viewModel.currentSpec.packetLogSubtitle,
                 systemImage: "terminal"
             ) {
                 Text("\(viewModel.packetLog.count) buffered")
@@ -600,7 +601,7 @@ struct DiagnosticsTabView: View {
                         if viewModel.packetLog.isEmpty {
                             Text(viewModel.packetCaptureEnabled
                                  ? "Waiting for packets — hover pen over tablet or press K1–K8…"
-                                 : "Click \"Capture Packets\" to inspect raw 12-byte HID hex reports.")
+                                 : "Click \"Capture Packets\" to inspect raw HID hex reports.")
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(.tertiary)
                                 .padding(12)

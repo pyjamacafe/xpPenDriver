@@ -7,12 +7,15 @@ import DecoMiniCore
 ///   deco-probe [--no-init] [--seize] [--seconds N]
 final class ProbeDelegate: HIDTabletTransportDelegate, @unchecked Sendable {
     private var count: UInt64 = 0
+    private var activeSpec: DeviceSpec = .decoMini7V2
 
     func transport(_ transport: HIDTabletTransport, didConnect info: ConnectedDeviceInfo) {
-        print("CONNECTED: \(info.productString) (\(info.manufacturerString)) \(info.spec.hexIdentifier)")
+        activeSpec = info.spec
+        print("CONNECTED: \(info.productString) (\(info.manufacturerString)) \(info.spec.hexIdentifier) [\(info.transportString)]")
+        print("  Protocol    : \(info.spec.protocolKind.rawValue) | \(info.spec.usageSummary)")
         print("  Logical Max : \(info.spec.maxX) x \(info.spec.maxY) (\(info.spec.widthMM) x \(info.spec.heightMM) mm)")
-        print("  Max Pressure: \(info.spec.maxPressure) | MaxIn: \(info.maxInputReportSize) | MaxOut: \(info.maxOutputReportSize)")
-        print("  Seized: \(info.seized) | InitReportOK: \(info.initReportSucceeded)")
+        print("  Max Pressure: \(info.spec.maxPressure) (mask 0x\(String(info.spec.pressureMask, radix: 16))) | MaxIn: \(info.maxInputReportSize) | MaxOut: \(info.maxOutputReportSize)")
+        print("  Seized: \(info.seized) | InitReportOK: \(info.spec.requiresInitReport ? String(info.initReportSucceeded) : "N/A (BLE HOGP)")")
         if let err = info.initReportErrorCode {
             print("  InitReportErr: \(HIDTabletTransport.formatIOReturn(err))")
         }
@@ -28,7 +31,7 @@ final class ProbeDelegate: HIDTabletTransportDelegate, @unchecked Sendable {
     func transport(_ transport: HIDTabletTransport, didReceiveReport report: [UInt8], reportID: UInt8, timestamp: TimeInterval) {
         count += 1
         let hex = report.map { String(format: "%02X", $0) }.joined(separator: " ")
-        let packet = HIDReportParser.parse(report)
+        let packet = HIDReportParser.parse(report, spec: activeSpec)
         print(String(format: "[%5llu] %@  |  %@", count, hex, HIDReportParser.describe(packet)))
         fflush(stdout)
     }
@@ -70,7 +73,7 @@ if interfaces.isEmpty {
     print("  No XP-Pen HID devices found.")
 } else {
     for (i, dict) in interfaces.enumerated() {
-        print("  [\(i)] \(dict["product"] ?? "") | VID=\(dict["vid"] ?? "") PID=\(dict["pid"] ?? "") | UsagePage=\(dict["usagePage"] ?? "") Usage=\(dict["usage"] ?? "") | In=\(dict["maxIn"] ?? "") Out=\(dict["maxOut"] ?? "")")
+        print("  [\(i)] \(dict["product"] ?? "") [\(dict["transport"] ?? "?")] | VID=\(dict["vid"] ?? "") PID=\(dict["pid"] ?? "") | UsagePage=\(dict["usagePage"] ?? "") Usage=\(dict["usage"] ?? "") | In=\(dict["maxIn"] ?? "") Out=\(dict["maxOut"] ?? "")")
     }
 }
 
@@ -79,7 +82,7 @@ if listOnly {
 }
 
 let delegate = ProbeDelegate()
-let transport = HIDTabletTransport(seizeDevice: seize, sendInitOnConnect: !noInit)
+let transport = HIDTabletTransport(seizeDevice: seize, autoSeizePreferredDevices: false, sendInitOnConnect: !noInit)
 transport.delegate = delegate
 transport.start()
 
