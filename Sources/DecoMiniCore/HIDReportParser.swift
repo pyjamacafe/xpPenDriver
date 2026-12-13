@@ -435,22 +435,11 @@ public enum HIDReportParser {
             let tiltX: Int8 = report.count >= 10 ? Int8(bitPattern: report[8]) : 0
             let tiltY: Int8 = report.count >= 10 ? Int8(bitPattern: report[9]) : 0
 
-            // Empirically verified on XP-Pen Deco MW BLE (Report ID 0x07):
-            // - Physical B1 (lower barrel) sets eraser/invert (0x04/0x08) without bit 1 (0x02).
-            // - Physical B2 (upper barrel) sets BOTH bit 1 (0x02) and eraser/invert (0x04/0x08).
-            let secondaryBits = eraserBit || invertBit
-            let button1: Bool
-            let button2: Bool
-            if barrelBit && secondaryBits {
-                button1 = false
-                button2 = true
-            } else if secondaryBits || barrelBit {
-                button1 = true
-                button2 = false
-            } else {
-                button1 = false
-                button2 = false
-            }
+            // Empirically verified from captured XP-Pen Deco MW BLE Report ID 0x07 logs:
+            // - Status 0xA4 (bit 2 = 0x04, Usage 0x45 Eraser) -> Physical Lower Button (B1, closer to nib)
+            // - Status 0xA2 (bit 1 = 0x02, Usage 0x44 Barrel Switch) -> Physical Upper Button (B2, further from nib)
+            let button1 = eraserBit || invertBit
+            let button2 = barrelBit
             let effectiveInRange = inRange || tipSwitch || rawPressure > 0
 
             return .pen(

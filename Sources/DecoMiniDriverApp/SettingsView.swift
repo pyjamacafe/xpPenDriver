@@ -569,6 +569,8 @@ struct OverviewTabView: View {
                             if dev.spec.hasBattery || viewModel.telemetry.battery != nil {
                                 if let bat = viewModel.telemetry.battery {
                                     specCell("Battery", bat.displayText, tint: batteryTint(for: bat))
+                                } else if viewModel.telemetry.bluetoothPermissionDenied {
+                                    specCell("Battery", "Bluetooth Denied", tint: .orange)
                                 } else {
                                     specCell("Battery", "Reading…")
                                 }

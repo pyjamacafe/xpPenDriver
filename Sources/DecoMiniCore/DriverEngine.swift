@@ -37,6 +37,8 @@ public struct LiveTelemetrySnapshot: Sendable, Equatable {
     public var battery: BatteryStatus? = nil
     /// `true` if `IOHIDManager` / `IOHIDDevice` reported `kIOReturnNotPermitted`.
     public var hidAccessDenied: Bool = false
+    /// `true` if CoreBluetooth reported `.unauthorized` while reading BLE tablet battery.
+    public var bluetoothPermissionDenied: Bool = false
     public var lastStatusMessage: String?
     public var lastStatusIsError: Bool = false
 
@@ -131,6 +133,11 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
         self.bleBatteryReader.onBatteryUpdate = { [weak self] status in
             self?.applyBatteryUpdate(status)
         }
+        self.bleBatteryReader.onAuthorizationDenied = { [weak self] denied in
+            self?.outputsLock.withLock { state in
+                state.telemetry.bluetoothPermissionDenied = denied
+            }
+        }
     }
 
     public func setCommandHandler(_ handler: (@Sendable (DriverCommand) -> Void)?) {
@@ -218,6 +225,7 @@ public final class DriverEngine: @unchecked Sendable, HIDTabletTransportDelegate
             state.telemetry.connectedDevice = info
             state.telemetry.battery = nil
             state.telemetry.hidAccessDenied = false
+            state.telemetry.bluetoothPermissionDenied = false
             if !info.spec.requiresInitReport {
                 state.telemetry.lastStatusMessage = "Connected to \(info.spec.name) via \(info.transportString) (\(info.spec.hexIdentifier))"
                 state.telemetry.lastStatusIsError = false

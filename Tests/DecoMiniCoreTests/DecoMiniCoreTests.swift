@@ -671,8 +671,8 @@ final class DecoMWProtocolTests: XCTestCase {
         XCTAssertFalse(hover.button2)
         XCTAssertTrue(hover.inRange)
 
-        // Physical lower barrel button (B1) sets secondary bits (0x04/0x08) without bit 1 (0x02).
-        for status: UInt8 in [0xA4, 0xA8, 0xAC, 0x24] {
+        // Physical lower barrel button (B1) sends status 0xA4 (bit 2 = 0x04, Usage 0x45 Eraser).
+        for status: UInt8 in [0xA4, 0xA8, 0x24] {
             let b1Raw: [UInt8] = [0x07, status, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00]
             guard case .pen(let b1Pen) = HIDReportParser.parse(b1Raw, spec: .decoMWBluetooth) else {
                 return XCTFail("Expected pen packet for B1 status 0x\(String(status, radix: 16))")
@@ -681,8 +681,8 @@ final class DecoMWProtocolTests: XCTestCase {
             XCTAssertFalse(b1Pen.button2, "Expected !B2 for status 0x\(String(status, radix: 16))")
         }
 
-        // Physical upper barrel button (B2) sets bit 1 (0x02) together with secondary bits (0x04/0x08).
-        for status: UInt8 in [0xA6, 0xAA, 0xAE, 0x26] {
+        // Physical upper barrel button (B2) sends status 0xA2 (bit 1 = 0x02, Usage 0x44 Barrel Switch).
+        for status: UInt8 in [0xA2, 0x22] {
             let b2Raw: [UInt8] = [0x07, status, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00]
             guard case .pen(let b2Pen) = HIDReportParser.parse(b2Raw, spec: .decoMWBluetooth) else {
                 return XCTFail("Expected pen packet for B2 status 0x\(String(status, radix: 16))")
@@ -691,8 +691,8 @@ final class DecoMWProtocolTests: XCTestCase {
             XCTAssertTrue(b2Pen.button2, "Expected B2 for status 0x\(String(status, radix: 16))")
         }
 
-        // Tip + B2 + max pressure (0xA7 = 0xA0 | 0x01 | 0x02 | 0x04).
-        let tipB2Raw: [UInt8] = [0x07, 0xA7, 0x50, 0x57, 0x92, 0x36, 0xFF, 0x1F, 0x00, 0x00]
+        // Tip + B2 + max pressure (0xA3 = 0xA0 | 0x01 | 0x02).
+        let tipB2Raw: [UInt8] = [0x07, 0xA3, 0x50, 0x57, 0x92, 0x36, 0xFF, 0x1F, 0x00, 0x00]
         guard case .pen(let tipB2) = HIDReportParser.parse(tipB2Raw, spec: .decoMWBluetooth) else {
             return XCTFail("Expected pen packet for Tip + B2")
         }
@@ -700,6 +700,15 @@ final class DecoMWProtocolTests: XCTestCase {
         XCTAssertFalse(tipB2.button1)
         XCTAssertTrue(tipB2.button2)
         XCTAssertEqual(tipB2.rawPressure, 8191)
+
+        // Tip + B1 (0xA5 = 0xA0 | 0x01 | 0x04).
+        let tipB1Raw: [UInt8] = [0x07, 0xA5, 0x50, 0x57, 0x92, 0x36, 0x40, 0x04, 0x00, 0x00]
+        guard case .pen(let tipB1) = HIDReportParser.parse(tipB1Raw, spec: .decoMWBluetooth) else {
+            return XCTFail("Expected pen packet for Tip + B1")
+        }
+        XCTAssertTrue(tipB1.tipSwitch)
+        XCTAssertTrue(tipB1.button1)
+        XCTAssertFalse(tipB1.button2)
 
         // Out-of-range packets: captured 0xC0 as well as 0x00.
         let oorCaptured: [UInt8] = [0x07, 0xC0, 0x3D, 0x2C, 0xEB, 0x22, 0x00, 0x00, 0x00, 0x00]
@@ -835,6 +844,21 @@ final class DecoMWProtocolTests: XCTestCase {
         XCTAssertEqual(BluetoothBatteryReader.parseBatteryLevelData(Data([100])), 100)
         XCTAssertNil(BluetoothBatteryReader.parseBatteryLevelData(Data([101])))
         XCTAssertNil(BluetoothBatteryReader.parseBatteryLevelData(Data()))
+
+        // Empirically captured XP-Pen Deco MW BLE vendor GATT FFE0/0003 battery notification.
+        let bleVendorDischarging = Data([0x02, 0xF2, 0x01, 0x63, 0x00, 0x00, 0x00, 0x08, 0x01, 0x40])
+        let parsedDischarging = BluetoothBatteryReader.parseVendorBatteryData(bleVendorDischarging)
+        XCTAssertEqual(parsedDischarging?.percentage, 99)
+        XCTAssertEqual(parsedDischarging?.isCharging, false)
+
+        let bleVendorCharging = Data([0x02, 0xF2, 0x01, 0x54, 0x01, 0x00, 0x00, 0x08, 0x01, 0x40])
+        let parsedCharging = BluetoothBatteryReader.parseVendorBatteryData(bleVendorCharging)
+        XCTAssertEqual(parsedCharging?.percentage, 84)
+        XCTAssertEqual(parsedCharging?.isCharging, true)
+
+        XCTAssertNil(BluetoothBatteryReader.parseVendorBatteryData(Data([0x02, 0xF2, 0x00, 0x63, 0x00])))
+        XCTAssertNil(BluetoothBatteryReader.parseVendorBatteryData(Data([0x02, 0xF2, 0x01, 0x65, 0x00])))
+        XCTAssertNil(BluetoothBatteryReader.parseVendorBatteryData(Data([0x02, 0xF2, 0x01])))
 
         // BatteryStatus UI presentation helpers.
         let lowStatus = BatteryStatus(percentage: 15, isCharging: false, source: .bluetoothGATT)

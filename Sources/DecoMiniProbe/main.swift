@@ -8,6 +8,20 @@ import DecoMiniCore
 final class ProbeDelegate: HIDTabletTransportDelegate, @unchecked Sendable {
     private var count: UInt64 = 0
     private var activeSpec: DeviceSpec = .decoMini7V2
+    private let bleBatteryReader = BluetoothBatteryReader()
+
+    init() {
+        bleBatteryReader.onBatteryUpdate = { status in
+            print("[BATTERY] \(status.displayText) (\(status.source.rawValue))")
+            fflush(stdout)
+        }
+        bleBatteryReader.onAuthorizationDenied = { denied in
+            if denied {
+                print("[BATTERY] Bluetooth permission denied")
+                fflush(stdout)
+            }
+        }
+    }
 
     func transport(_ transport: HIDTabletTransport, didConnect info: ConnectedDeviceInfo) {
         activeSpec = info.spec
@@ -19,11 +33,15 @@ final class ProbeDelegate: HIDTabletTransportDelegate, @unchecked Sendable {
         if let err = info.initReportErrorCode {
             print("  InitReportErr: \(HIDTabletTransport.formatIOReturn(err))")
         }
+        if info.spec.hasBattery && info.spec.transport == .bluetoothLE {
+            bleBatteryReader.startMonitoring(productName: info.productString, physicalDeviceUniqueID: info.physicalDeviceUniqueID)
+        }
         print("Listening for HID reports (move pen or press express keys)...")
         fflush(stdout)
     }
 
     func transportDidDisconnect(_ transport: HIDTabletTransport) {
+        bleBatteryReader.stop()
         print("DISCONNECTED")
         fflush(stdout)
     }
